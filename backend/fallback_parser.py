@@ -249,14 +249,20 @@ def _parse_items(text: str, rules: dict) -> list[dict]:
 def parse_draft_command(text: str, members: list[str], rules: dict, draft: dict) -> dict | None:
     if not isinstance(draft, dict):
         return empty_result(text)
-    normalized = re.sub(r"[^\w ]", " ", text.lower()).strip()
+    # Saaras codemix can return these commands in Malayalam script.
+    spoken = text.lower().strip(" .,!?।")
+    native_commands = {"ശരി": "sheri", "ശെരി": "sheri", "അതെ": "yes",
+                       "വേണ്ട": "venda", "വേണ്ടാ": "venda", "റദ്ദാക്കുക": "cancel", "ഇല്ല": "no"}
+    command_text = native_commands.get(spoken, text.lower())
+    command_text = re.sub(r"^അല്ല[\s,]+", "no, ", command_text)
+    normalized = re.sub(r"[^\w ]", " ", command_text).strip()
     normalized = " ".join(normalized.split())
     base = empty_result(text)
     if normalized in {"cancel", "venda", "discard", "no"}:
         base.update(intent="cancel", readback_text="Entry cancelled.")
         return base
     confirm = normalized in {"correct", "sheri", "yes", "ok", "okay", "confirm"}
-    edit = re.match(r"^(?:no[\s,]+|change (?:the )?amount to\s+|make it\s+)", text.lower())
+    edit = re.match(r"^(?:no[\s,]+|change (?:the )?amount to\s+|make it\s+)", command_text)
     if not (confirm or edit):
         return None
     if draft.get("member") not in members or draft.get("needs_disambiguation"):
@@ -265,7 +271,7 @@ def parse_draft_command(text: str, members: list[str], rules: dict, draft: dict)
     try:
         items = normalize_items(draft.get("items", []), rules)
         if edit:
-            content = normalize_number_words(text.lower()[edit.end():])
+            content = normalize_number_words(command_text[edit.end():])
             if (UNSUPPORTED_NUMBER_PATTERN.search(content) or NEGATION_PATTERN.search(content)
                     or re.search(r"\d", NUMBER_PATTERN.sub("", content))):
                 raise ValueError("Unclear correction")

@@ -227,6 +227,17 @@ class KeylessParserTests(unittest.TestCase):
             self.assertEqual(parse_manglish(phrase, MEMBERS, RULES, draft)["intent"], "unclear")
         self.assertEqual(parse_manglish("correct", MEMBERS, RULES, [draft])["intent"], "unclear")
 
+    def test_native_malayalam_confirmation_commands(self):
+        draft = parse_manglish("Leela 200 deposit", MEMBERS, RULES)
+        for phrase, intent in [("ശരി", "confirm"), ("ശരി.", "confirm"), ("അതെ", "confirm"),
+                               ("വേണ്ട", "cancel"), ("ഇല്ല", "cancel"), ("അല്ല, 300", "edit")]:
+            with self.subTest(phrase=phrase):
+                result = parse_manglish(phrase, MEMBERS, RULES, draft)
+                self.assertEqual(result["intent"], intent)
+                self.assertEqual(result["transcript"], phrase)
+                if intent == "edit":
+                    self.assertEqual(result["items"][0]["amount"], 300)
+
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyless_pipeline_never_contacts_providers(self):
