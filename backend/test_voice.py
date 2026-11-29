@@ -264,6 +264,29 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["needs_disambiguation"])
             self.assertIsNone(result["member"])
 
+    async def test_explicit_multiple_members_cannot_be_combined_by_model(self):
+        payload = {"intent": "new_entry", "member": "Leela", "items": [{"type": "thrift_deposit", "amount": 500}]}
+        with patch.object(voice, "_extract_with_gemini", new_callable=AsyncMock, return_value=payload), patch.object(voice, "generate_tts", new_callable=AsyncMock, return_value=None):
+            result = await process_voice_input(None, None, "Leela 200 deposit and Beena 300 deposit", MEMBERS, RULES)
+            self.assertEqual(result["intent"], "unclear")
+            self.assertEqual(result["items"], [])
+            result = await process_voice_input(None, None, "Leela 500 deposit REMARK collected by Beena", MEMBERS, RULES)
+            self.assertEqual(result["member"], "Leela")
+            self.assertFalse(result["needs_disambiguation"])
+
+    async def test_partial_credentials_have_defined_fallback_behavior(self):
+        payload = {"intent": "new_entry", "member": "Leela", "items": [{"type": "thrift_deposit", "amount": 200}]}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test", "SARVAM_API_KEY": ""}), patch.object(voice, "_extract_with_gemini", new_callable=AsyncMock, return_value=payload):
+            result = await process_voice_input(None, None, "Leela 200 deposit", MEMBERS, RULES)
+            self.assertEqual(result["ai_mode"], "live")
+            self.assertIsNone(result["audio_base64"])
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "SARVAM_API_KEY": "test"}), patch.object(voice, "generate_tts", new_callable=AsyncMock, return_value=AUDIO_BASE64):
+            result = await process_voice_input(None, None, "Leela 200 deposit", MEMBERS, RULES)
+            self.assertEqual(result["ai_mode"], "demo_fallback")
+            self.assertEqual(result["audio_base64"], AUDIO_BASE64)
+        result = await process_voice_input(None, None, "correct", MEMBERS, RULES, [])
+        self.assertEqual(result["intent"], "unclear")
+
 
 @unittest.skipUnless(HAS_HTTPX, "httpx not installed")
 class SarvamTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -325,6 +348,29 @@ class SarvamTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await voice._transcribe(WAV, "phrase.wav"), "")
             self.assertIsNone(await voice.generate_tts("Hello"))
 
+    async def test_truncated_wav_and_oversized_text_are_rejected(self):
+        for content in [b"RIFF0000WAVE", WAV[:30], WAV[:-2]]:
+            encoded = base64.b64encode(content).decode()
+            with self.subTest(length=len(content)), self.transport(lambda request: self.httpx.Response(200, json={"audios": [encoded]})):
+                self.assertIsNone(await voice.generate_tts("Hello"))
+        with patch.object(self.httpx, "AsyncClient") as constructor:
+            self.assertIsNone(await voice.generate_tts("a" * 2501))
+            self.assertIsNone(await voice.generate_tts("   "))
+            constructor.assert_not_called()
+
+    async def test_total_deadline_and_cancellation(self):
+        import asyncio
+        async def slow(request):
+            await asyncio.sleep(0.1)
+            return self.httpx.Response(200, json={"transcript": "Leela 200 deposit"})
+        with patch.object(voice, "PROVIDER_TIMEOUT_SECONDS", 0.001), self.transport(slow):
+            self.assertEqual(await voice._transcribe(WAV, "speech.wav"), "")
+            self.assertIsNone(await voice.generate_tts("Hello"))
+        async def cancelled(request):
+            raise asyncio.CancelledError()
+        with self.transport(cancelled), self.assertRaises(asyncio.CancelledError):
+            await voice._transcribe(WAV, "speech.wav")
+
 
 @unittest.skipUnless(HAS_GENAI, "google-genai not installed")
 class GeminiSDKTests(unittest.IsolatedAsyncioTestCase):
@@ -358,6 +404,49 @@ class GeminiSDKTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["ai_mode"], "demo_fallback")
             self.assertEqual(result["items"][0]["amount"], 200)
 
+    @unittest.skipUnless(HAS_HTTPX, "httpx not installed")
+    async def test_actual_sdk_serializes_schema_and_parses_wire_response(self):
+        """Exercise the real SDK; only the remote HTTP server is replaced."""
+        import httpx
+        from google import genai
+        real_client = genai.Client
+        requests = []
+        for index, (phrase, member, kinds) in enumerate(PHRASES):
+            async def handler(request):
+                body = json.loads(await request.aread())
+                requests.append(body)
+                self.assertEqual(request.method, "POST")
+                self.assertTrue(request.url.path.endswith("models/gemini-2.5-flash:generateContent"))
+                config = body["generationConfig"]
+                self.assertEqual(config["responseMimeType"], "application/json")
+                schema = config["responseSchema"]
+                self.assertIn("items", schema["properties"])
+                self.assertNotIn("exclusiveMinimum", json.dumps(schema))
+                self.assertIn("systemInstruction", body)
+                payload = {"intent": "new_entry", "member": member,
+                           "items": [{"type": kind, "amount": amount} for kind, amount in zip(kinds, EXPECTED_AMOUNTS[index])]}
+                return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": [{"text": json.dumps(payload)}]}, "finishReason": "STOP"}]})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport_client:
+                def client_factory(**kwargs):
+                    kwargs["http_options"].httpx_async_client = transport_client
+                    return real_client(**kwargs)
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "unit-test-key", "SARVAM_API_KEY": ""}), patch.object(genai, "Client", side_effect=client_factory):
+                    result = await process_voice_input(None, None, phrase, MEMBERS, RULES)
+                    self.assertEqual(result["ai_mode"], "live")
+                    self.assertEqual(result["member"], member)
+                    self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
+                    assert_response_contract(self, result)
+        self.assertEqual(len(requests), 10)
+
+    def test_schema_rejects_boolean_and_nonfinite_financial_values(self):
+        schema = voice._extraction_schema()
+        for bad in [True, float("nan"), float("inf"), "200"]:
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                schema.model_validate({"intent": "new_entry", "member": "Leela", "items": [{"type": "thrift_deposit", "amount": bad}]})
+        for bad in [True, 1.5, "10"]:
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                schema.model_validate({"items": [{"type": "internal_loan", "amount": 5000, "tenure_months": bad}]})
+
 
 @unittest.skipUnless(LIVE_READY, "use --live with both API keys for real provider checks")
 class LiveProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -383,6 +472,38 @@ class LiveProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([i["type"] for i in result["items"]], kinds)
                 self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
                 self.assertIsNotNone(result["audio_base64"])
+
+
+def assert_playable_wav(case, encoded):
+    case.assertIsInstance(encoded, str)
+    with wave.open(io.BytesIO(base64.b64decode(encoded, validate=True)), "rb") as recording:
+        case.assertGreater(recording.getnframes(), 0)
+        expected = recording.getnframes() * recording.getsampwidth() * recording.getnchannels()
+        case.assertEqual(len(recording.readframes(recording.getnframes())), expected)
+
+
+def assert_response_contract(case, response):
+    case.assertEqual(set(response), {"ai_mode", "transcript", "intent", "member", "needs_disambiguation",
+                                   "candidate_members", "items", "remark", "readback_text", "audio_base64"})
+    case.assertIn(response["ai_mode"], {"live", "demo_fallback"})
+    case.assertIn(response["intent"], {"new_entry", "confirm", "cancel", "edit", "unclear"})
+    case.assertIsInstance(response["transcript"], str)
+    case.assertIsInstance(response["readback_text"], str)
+    case.assertIsInstance(response["needs_disambiguation"], bool)
+    case.assertIsInstance(response["candidate_members"], list)
+    case.assertIsInstance(response["items"], list)
+    case.assertTrue(response["member"] is None or response["member"] in MEMBERS)
+    case.assertTrue(response["remark"] is None or isinstance(response["remark"], str))
+    case.assertTrue(response["audio_base64"] is None or isinstance(response["audio_base64"], str))
+    for item in response["items"]:
+        case.assertEqual(set(item), {"type", "amount", "tenure_months", "monthly_interest", "monthly_installment", "confidence"})
+        case.assertIn(item["type"], voice.TransactionType.__args__)
+        case.assertGreater(item["amount"], 0)
+        case.assertIn(item["confidence"], {"high", "low"})
+        if item["type"] != "internal_loan":
+            case.assertIsNone(item["tenure_months"])
+            case.assertIsNone(item["monthly_interest"])
+            case.assertIsNone(item["monthly_installment"])
 
 
 if __name__ == "__main__":
