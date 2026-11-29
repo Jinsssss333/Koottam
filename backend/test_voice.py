@@ -1,13 +1,54 @@
-"""Standalone smoke checks for Koottam's keyless and optional live voice modes.
+"""Run Branch 2 checks without keys: python backend/test_voice.py
 
-Run from ``backend/`` with ``python test_voice.py``. Live provider checks run only
-when both API keys are configured; no key is required for the deterministic suite.
+Mocked provider checks additionally need httpx, google-genai and Pydantic 2.
+Opt in to real (billable) Gemini/TTS calls with --live and both API keys.
+For ten real audio checks, also set KOOTTAM_TEST_AUDIO_DIR to a directory with
+01.wav through 10.wav, speaking the ten PHRASES below in the same order.
+The module supports both direct execution and python -m unittest backend.test_voice.
 """
 
 from __future__ import annotations
 
+import base64
+import importlib.util
+import io
+import json
 import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
+import wave
+
+try:
+    from . import voice_services as voice
+except ImportError:
+    import voice_services as voice
+
+LIVE_REQUESTED = "--live" in sys.argv
+if LIVE_REQUESTED:
+    sys.argv.remove("--live")
+LIVE_READY = LIVE_REQUESTED and all(os.getenv(k, "").strip() for k in ("SARVAM_API_KEY", "GEMINI_API_KEY"))
+try:
+    HAS_GENAI = importlib.util.find_spec("google.genai") is not None
+except ModuleNotFoundError:
+    HAS_GENAI = False
+HAS_HTTPX = importlib.util.find_spec("httpx") is not None
+
+
+def sample_wav():
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 160)
+    return stream.getvalue()
+
+
+WAV = sample_wav()
+AUDIO_BASE64 = base64.b64encode(WAV).decode()
 
 try:
     from .fallback_parser import parse_manglish
@@ -37,18 +78,19 @@ PHRASES = [
     ("Kavitha, 50 yathra", "Kavitha", ["trip_fund"]),
 ]
 
+EXPECTED_AMOUNTS = [[200, 10], [5000], [50], [200], [500], [10], [20], [200, 20], [5000], [50]]
+
 
 class KeylessParserTests(unittest.TestCase):
     def test_ten_manglish_phrases(self) -> None:
-        for utterance, expected_member, expected_types in PHRASES:
+        for index, (utterance, expected_member, expected_types) in enumerate(PHRASES):
             with self.subTest(utterance=utterance):
                 result = parse_manglish(utterance, MEMBERS, RULES)
                 self.assertEqual(result["intent"], "new_entry")
                 self.assertEqual(result["member"], expected_member)
                 self.assertEqual([item["type"] for item in result["items"]], expected_types)
                 self.assertTrue(result["readback_text"])
-                expected_amounts = [[200, 10], [5000], [50], [200], [500], [10], [20], [200, 20], [5000], [50]]
-                self.assertEqual([item["amount"] for item in result["items"]], expected_amounts[PHRASES.index((utterance, expected_member, expected_types))])
+                self.assertEqual([item["amount"] for item in result["items"]], EXPECTED_AMOUNTS[index])
 
     def test_defaults_and_loan_math(self) -> None:
         thrift = parse_manglish("Leela deposit", MEMBERS, RULES)
@@ -130,15 +172,173 @@ class KeylessParserTests(unittest.TestCase):
         self.assertEqual((loan["monthly_interest"], loan["monthly_installment"]), (100, 600))
 
 
+class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_keyless_pipeline_never_contacts_providers(self):
+        with patch.dict(os.environ, {"SARVAM_API_KEY": "", "GEMINI_API_KEY": ""}):
+            for index, (phrase, member, kinds) in enumerate(PHRASES):
+                result = await process_voice_input(None, None, phrase, MEMBERS, RULES)
+                self.assertEqual(result["ai_mode"], "demo_fallback")
+                self.assertEqual(result["member"], member)
+                self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
+                self.assertIsNone(result["audio_base64"])
+            silent = await process_voice_input(b"", "silent.wav", None, MEMBERS, RULES)
+            self.assertEqual(silent["intent"], "unclear")
+            self.assertEqual(await voice.generate_tts(""), None)
+
+    async def test_draft_commands_bypass_gemini(self):
+        draft = parse_manglish("Beena 5000 loan", MEMBERS, RULES)
+        draft["ai_mode"] = "live"
+        with patch.object(voice, "_extract_with_gemini", new_callable=AsyncMock) as extract, patch.object(voice, "generate_tts", new_callable=AsyncMock, return_value=None):
+            for phrase, expected in [("Sheri", "confirm"), ("Venda", "cancel"), ("No, 3000", "edit")]:
+                result = await process_voice_input(None, None, phrase, MEMBERS, RULES, draft)
+                self.assertEqual(result["intent"], expected)
+                self.assertEqual(result["ai_mode"], "live")
+            extract.assert_not_awaited()
+
+    async def test_invalid_model_drafts_fall_back_without_partial_entries(self):
+        for items in [[{"type": "internal_loan", "amount": 5000, "tenure_months": 0}],
+                      [{"type": "thrift_deposit", "amount": float("nan")}],
+                      [{"type": "thrift_deposit", "amount": 200}, {"type": "unknown", "amount": 10}]]:
+            with self.subTest(items=items), patch.object(voice, "_extract_with_gemini", new_callable=AsyncMock, return_value={"intent": "new_entry", "member": "Beena", "items": items}), patch.object(voice, "generate_tts", new_callable=AsyncMock, return_value=None):
+                result = await process_voice_input(None, None, "Beena 5000 loan", MEMBERS, RULES)
+                self.assertEqual(result["ai_mode"], "demo_fallback")
+                self.assertEqual(result["items"][0]["monthly_interest"], 50)
+
+    async def test_provider_readback_is_rebuilt_from_calculated_items(self):
+        payload = {"intent": "new_entry", "member": "Beena", "items": [{"type": "internal_loan", "amount": 5000, "monthly_interest": 999}], "readback_text": "999 rupees interest"}
+        with patch.object(voice, "_extract_with_gemini", new_callable=AsyncMock, return_value=payload), patch.object(voice, "generate_tts", new_callable=AsyncMock, return_value=None):
+            result = await process_voice_input(None, None, "Beena 5000 loan", MEMBERS, RULES)
+            self.assertEqual(result["ai_mode"], "live")
+            self.assertIn("50 rupees", result["readback_text"])
+            self.assertIn("550 rupees", result["readback_text"])
+            self.assertNotIn("999", result["readback_text"])
+
+    async def test_model_cannot_resolve_an_ambiguous_name_silently(self):
+        payload = {"intent": "new_entry", "member": "Suma", "items": [{"type": "thrift_deposit", "amount": 200}]}
+        with patch.object(voice, "_extract_with_gemini", new_callable=AsyncMock, return_value=payload), patch.object(voice, "generate_tts", new_callable=AsyncMock, return_value=None):
+            result = await process_voice_input(None, None, "Sma 200 deposit", MEMBERS, RULES)
+            self.assertTrue(result["needs_disambiguation"])
+            self.assertIsNone(result["member"])
+
+
+@unittest.skipUnless(HAS_HTTPX, "httpx not installed")
+class SarvamTransportTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import httpx
+        self.httpx = httpx
+        self.client_class = httpx.AsyncClient
+        self.keys = patch.dict(os.environ, {"SARVAM_API_KEY": "unit-test-key", "GEMINI_API_KEY": ""})
+        self.keys.start()
+        self.addCleanup(self.keys.stop)
+
+    def transport(self, handler):
+        return patch.object(self.httpx, "AsyncClient", side_effect=lambda **kw: self.client_class(transport=self.httpx.MockTransport(handler), **kw))
+
+    async def test_stt_multipart_contract(self):
+        from email.parser import BytesParser
+        from email.policy import default
+        async def handler(request):
+            self.assertEqual(str(request.url), voice.SARVAM_STT_URL)
+            self.assertEqual(request.headers["api-subscription-key"], "unit-test-key")
+            content = await request.aread()
+            envelope = b"Content-Type: " + request.headers["Content-Type"].encode() + b"\r\n\r\n" + content
+            parts = BytesParser(policy=default).parsebytes(envelope).iter_parts()
+            fields = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True) for p in parts}
+            self.assertEqual(fields["model"], b"saaras:v4")
+            self.assertEqual(fields["mode"], b"codemix")
+            self.assertEqual(fields["language_code"], b"ml-IN")
+            self.assertEqual(json.loads(fields["keyterms"]), voice.SARVAM_KEYTERMS)
+            self.assertEqual(fields["file"], WAV)
+            return self.httpx.Response(200, json={"transcript": "Leela 200 deposit"})
+        with self.transport(handler):
+            self.assertEqual(await voice._transcribe(WAV, "phrase.wav"), "Leela 200 deposit")
+
+    async def test_tts_contract_and_wav(self):
+        def handler(request):
+            self.assertEqual(str(request.url), voice.SARVAM_TTS_URL)
+            data = json.loads(request.content)
+            self.assertEqual(data, {"text": "Leela, 200 rupees deposit.", "language_code": "en-IN", "model": "bulbul:v4-flash", "speaker": "simran_en_customer", "pace": 0.92, "output_audio_codec": "wav"})
+            return self.httpx.Response(200, json={"audios": [AUDIO_BASE64]})
+        with self.transport(handler):
+            self.assertEqual(await voice.generate_tts("Leela, 200 rupees deposit."), AUDIO_BASE64)
+
+    async def test_malformed_audio_and_transcripts(self):
+        for payload in [{}, {"audios": []}, {"audios": ["not base64"]}, {"audios": ["aGVsbG8="]}]:
+            with self.subTest(payload=payload), self.transport(lambda request: self.httpx.Response(200, json=payload)):
+                self.assertIsNone(await voice.generate_tts("Hello"))
+        with self.transport(lambda request: self.httpx.Response(200, json={"transcript": None})):
+            self.assertEqual(await voice._transcribe(WAV, "speech.wav"), "")
+
+    async def test_provider_failures_and_text_backup(self):
+        for status in (401, 429, 500):
+            with self.subTest(status=status), self.transport(lambda request: self.httpx.Response(status)):
+                result = await process_voice_input(WAV, "phrase.wav", "Leela 200 deposit", MEMBERS, RULES)
+                self.assertEqual(result["items"][0]["amount"], 200)
+                self.assertIsNone(result["audio_base64"])
+        def timeout(request):
+            raise self.httpx.ReadTimeout("test timeout", request=request)
+        with self.transport(timeout):
+            self.assertEqual(await voice._transcribe(WAV, "phrase.wav"), "")
+            self.assertIsNone(await voice.generate_tts("Hello"))
+
+
+@unittest.skipUnless(HAS_GENAI, "google-genai not installed")
+class GeminiSDKTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ten_phrases_with_real_schema_and_mocked_sdk(self):
+        from google import genai
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "unit-test-key", "SARVAM_API_KEY": ""}), patch.object(genai, "Client") as constructor:
+            generate = constructor.return_value.aio.__aenter__.return_value.models.generate_content = AsyncMock()
+            for index, (phrase, member, kinds) in enumerate(PHRASES):
+                payload = {"intent": "new_entry", "member": member, "items": [{"type": kind, "amount": amount} for kind, amount in zip(kinds, EXPECTED_AMOUNTS[index])]}
+                generate.return_value = SimpleNamespace(parsed=None, text=json.dumps(payload))
+                result = await process_voice_input(None, None, phrase, MEMBERS, RULES)
+                self.assertEqual(result["ai_mode"], "live")
+                self.assertEqual(result["member"], member)
+                self.assertEqual([i["type"] for i in result["items"]], kinds)
+                self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
+                call = generate.call_args.kwargs
+                self.assertEqual(call["model"], "gemini-2.5-flash")
+                self.assertEqual(json.loads(call["contents"])["utterance"], phrase)
+                self.assertIn("$defs", call["config"].response_schema.model_json_schema())
+            self.assertEqual(constructor.return_value.aio.__aexit__.await_count, 10)
+
+    async def test_sdk_error_and_invalid_json_fall_back(self):
+        from google import genai
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "unit-test-key", "SARVAM_API_KEY": ""}), patch.object(genai, "Client") as constructor:
+            generate = constructor.return_value.aio.__aenter__.return_value.models.generate_content = AsyncMock(side_effect=RuntimeError("provider unavailable"))
+            result = await process_voice_input(None, None, "Leela 200 deposit", MEMBERS, RULES)
+            self.assertEqual(result["ai_mode"], "demo_fallback")
+            generate.side_effect = None
+            generate.return_value = SimpleNamespace(parsed=None, text="invalid JSON")
+            result = await process_voice_input(None, None, "Leela 200 deposit", MEMBERS, RULES)
+            self.assertEqual(result["ai_mode"], "demo_fallback")
+            self.assertEqual(result["items"][0]["amount"], 200)
+
+
+@unittest.skipUnless(LIVE_READY, "use --live with both API keys for real provider checks")
 class LiveProviderTests(unittest.IsolatedAsyncioTestCase):
-    @unittest.skipUnless(os.getenv("SARVAM_API_KEY") and os.getenv("GEMINI_API_KEY"), "live API keys not configured")
-    async def test_ten_phrases_through_live_extractor(self) -> None:
-        for utterance, expected_member, expected_types in PHRASES:
+    async def test_ten_phrases_through_live_extractor(self):
+        for index, (utterance, member, kinds) in enumerate(PHRASES):
             with self.subTest(utterance=utterance):
                 result = await process_voice_input(None, None, utterance, MEMBERS, RULES)
                 self.assertEqual(result["ai_mode"], "live")
-                self.assertEqual(result["member"], expected_member)
-                self.assertEqual([item["type"] for item in result["items"]], expected_types)
+                self.assertEqual(result["member"], member)
+                self.assertEqual([i["type"] for i in result["items"]], kinds)
+                self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
+                self.assertIsNotNone(result["audio_base64"])
+
+    @unittest.skipUnless(os.getenv("KOOTTAM_TEST_AUDIO_DIR"), "real Malayalam audio fixtures not supplied")
+    async def test_ten_recorded_phrases(self):
+        folder = Path(os.environ["KOOTTAM_TEST_AUDIO_DIR"])
+        for index, (_, member, kinds) in enumerate(PHRASES):
+            audio_path = folder / f"{index + 1:02d}.wav"
+            with self.subTest(file=audio_path.name):
+                result = await process_voice_input(audio_path.read_bytes(), audio_path.name, None, MEMBERS, RULES)
+                self.assertEqual(result["ai_mode"], "live")
+                self.assertEqual(result["member"], member)
+                self.assertEqual([i["type"] for i in result["items"]], kinds)
+                self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
+                self.assertIsNotNone(result["audio_base64"])
 
 
 if __name__ == "__main__":
