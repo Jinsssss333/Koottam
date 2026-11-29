@@ -1,22 +1,35 @@
-"""Run Branch 2 checks without keys: python backend/test_voice.py
+"""Branch 2 verification, Python 3.11+. Run from the repository root:
 
-Mocked provider checks additionally need httpx, google-genai and Pydantic 2.
-Opt in to real (billable) Gemini/TTS calls with --live and both API keys.
-For ten real audio checks, also set KOOTTAM_TEST_AUDIO_DIR to a directory with
-01.wav through 10.wav, speaking the ten PHRASES below in the same order.
-The module supports both direct execution and python -m unittest backend.test_voice.
+  python backend/test_voice.py                    # offline regression/protocol checks
+  python backend/test_voice.py --check-config     # key presence only, never secret values
+  python backend/test_voice.py --list-phrases      # guide for ten human recordings
+  python backend/test_voice.py --live-text        # real Gemini + TTS, no STT claim
+  python backend/test_voice.py --live --audio-dir /path/to/recordings --report /tmp/voice-live.json
+
+Both live modes require SARVAM_API_KEY and GEMINI_API_KEY in the environment;
+they make real, billable requests. No .env loader is implied. Full --live fails
+preflight unless all ten 01–10 recordings exist. Each must be under 30 seconds.
+The offline suite never contacts providers even when keys exist in the shell.
+Dependencies for protocol/live checks: httpx, google-genai, Pydantic 2. The core
+keyless pipeline uses only the standard library. Shared dependencies and Docker
+are owned by Branch 1; no backend/core files are modified by this script.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import importlib.util
+import importlib.metadata
 import io
 import json
 import os
+import platform
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 import wave
@@ -26,10 +39,9 @@ try:
 except ImportError:
     import voice_services as voice
 
-LIVE_REQUESTED = "--live" in sys.argv
-if LIVE_REQUESTED:
-    sys.argv.remove("--live")
-LIVE_READY = LIVE_REQUESTED and all(os.getenv(k, "").strip() for k in ("SARVAM_API_KEY", "GEMINI_API_KEY"))
+LIVE_ENABLED = False
+LIVE_AUDIO_FILES = []
+
 try:
     HAS_GENAI = importlib.util.find_spec("google.genai") is not None
 except ModuleNotFoundError:
@@ -448,30 +460,69 @@ class GeminiSDKTests(unittest.IsolatedAsyncioTestCase):
                 schema.model_validate({"items": [{"type": "internal_loan", "amount": 5000, "tenure_months": bad}]})
 
 
-@unittest.skipUnless(LIVE_READY, "use --live with both API keys for real provider checks")
 class LiveProviderTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ten_phrases_through_live_extractor(self):
-        for index, (utterance, member, kinds) in enumerate(PHRASES):
-            with self.subTest(utterance=utterance):
-                result = await process_voice_input(None, None, utterance, MEMBERS, RULES)
-                self.assertEqual(result["ai_mode"], "live")
-                self.assertEqual(result["member"], member)
-                self.assertEqual([i["type"] for i in result["items"]], kinds)
-                self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
-                self.assertIsNotNone(result["audio_base64"])
+    """Real remote calls. Enabled exclusively by main() after preflight succeeds."""
+    async def asyncSetUp(self):
+        if not LIVE_ENABLED:
+            self.skipTest("real providers require explicit CLI mode and preflight")
 
-    @unittest.skipUnless(os.getenv("KOOTTAM_TEST_AUDIO_DIR"), "real Malayalam audio fixtures not supplied")
+    def check_result(self, result, member, kinds, amounts):
+        assert_response_contract(self, result)
+        self.assertEqual(result["ai_mode"], "live")
+        self.assertEqual(result["intent"], "new_entry")
+        self.assertEqual(result["member"], member)
+        self.assertFalse(result["needs_disambiguation"])
+        self.assertEqual([i["type"] for i in result["items"]], kinds)
+        self.assertEqual([i["amount"] for i in result["items"]], amounts)
+        assert_playable_wav(self, result["audio_base64"])
+        for item in result["items"]:
+            if item["type"] == "internal_loan":
+                self.assertEqual(item["monthly_interest"], 50)
+                self.assertEqual(item["monthly_installment"], 550)
+                self.assertEqual(item["tenure_months"], 10)
+                self.assertIn("550 rupees", result["readback_text"])
+
+    async def test_ten_live_text_phrases(self):
+        for index, (phrase, member, kinds) in enumerate(PHRASES):
+            with self.subTest(phrase_number=index + 1):
+                result = await process_voice_input(None, None, phrase, MEMBERS, RULES)
+                self.check_result(result, member, kinds, EXPECTED_AMOUNTS[index])
+
+    async def test_live_defaults_remarks_and_commands(self):
+        for phrase, member, kind, amount in [
+            ("Leela deposit", "Leela", "thrift_deposit", 200),
+            ("Mini absent fine", "Mini", "attendance_fine", 10),
+            ("Geetha late fine", "Geetha", "late_fine", 20),
+            ("Radha 500 loan return, remark paid late", "Radha", "loan_repayment", 500),
+        ]:
+            result = await process_voice_input(None, None, phrase, MEMBERS, RULES)
+            self.check_result(result, member, [kind], [amount])
+            if "remark" in phrase:
+                self.assertEqual(result["remark"], "paid late")
+        draft = await process_voice_input(None, None, "Beena 5000 loan", MEMBERS, RULES)
+        self.check_result(draft, "Beena", ["internal_loan"], [5000])
+        for command, intent in [("Sheri", "confirm"), ("Venda", "cancel"), ("No, 3000", "edit")]:
+            result = await process_voice_input(None, None, command, MEMBERS, RULES, draft)
+            assert_response_contract(self, result)
+            self.assertEqual(result["intent"], intent)
+            assert_playable_wav(self, result["audio_base64"])
+            if intent == "edit":
+                self.assertEqual(result["items"][0]["monthly_interest"], 30)
+                self.assertEqual(result["items"][0]["monthly_installment"], 330)
+        result = await process_voice_input(None, None, "Sma 200 deposit", MEMBERS, RULES)
+        self.assertTrue(result["needs_disambiguation"])
+        self.assertIn("Suma", result["candidate_members"])
+        self.assertIsNone(result["member"])
+        assert_playable_wav(self, result["audio_base64"])
+
     async def test_ten_recorded_phrases(self):
-        folder = Path(os.environ["KOOTTAM_TEST_AUDIO_DIR"])
-        for index, (_, member, kinds) in enumerate(PHRASES):
-            audio_path = folder / f"{index + 1:02d}.wav"
-            with self.subTest(file=audio_path.name):
+        self.assertEqual(len(LIVE_AUDIO_FILES), len(PHRASES), "full live preflight must supply ten recordings")
+        for index, (audio_path, (_, member, kinds)) in enumerate(zip(LIVE_AUDIO_FILES, PHRASES)):
+            with self.subTest(recording_number=index + 1):
+                # Intentionally no text backup: a failed STT must fail this test.
                 result = await process_voice_input(audio_path.read_bytes(), audio_path.name, None, MEMBERS, RULES)
-                self.assertEqual(result["ai_mode"], "live")
-                self.assertEqual(result["member"], member)
-                self.assertEqual([i["type"] for i in result["items"]], kinds)
-                self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
-                self.assertIsNotNone(result["audio_base64"])
+                self.assertTrue(result["transcript"].strip())
+                self.check_result(result, member, kinds, EXPECTED_AMOUNTS[index])
 
 
 def assert_playable_wav(case, encoded):
@@ -506,5 +557,152 @@ def assert_response_contract(case, response):
             case.assertIsNone(item["monthly_installment"])
 
 
+class RunnerTests(unittest.TestCase):
+    def test_preflight_fails_without_keys_and_never_prints_values(self):
+        with patch.dict(os.environ, {"SARVAM_API_KEY": "", "GEMINI_API_KEY": "secret-sentinel"}):
+            config = configuration()
+            errors, _ = live_preflight(False, None)
+            self.assertTrue(any("SARVAM_API_KEY" in e for e in errors))
+            self.assertNotIn("secret-sentinel", json.dumps(config))
+            self.assertEqual(config["keys"]["GEMINI_API_KEY"], "PRESENT")
+
+    def test_full_live_requires_all_recordings(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"SARVAM_API_KEY": "test", "GEMINI_API_KEY": "test"}):
+            errors, files = live_preflight(True, folder)
+            self.assertEqual(len(files), 0)
+            self.assertTrue(any("01" in e for e in errors))
+            for index in range(1, 11):
+                (Path(folder) / f"{index:02d}.wav").write_bytes(WAV)
+            errors, files = live_preflight(True, folder)
+            self.assertEqual(len(files), 10)
+            self.assertFalse(any("recording" in e for e in errors))
+            (Path(folder) / "01.webm").write_bytes(b"duplicate")
+            errors, _ = live_preflight(True, folder)
+            self.assertTrue(any("01" in e for e in errors))
+
+    def test_live_without_prerequisites_exits_nonzero(self):
+        with patch.dict(os.environ, {"SARVAM_API_KEY": "", "GEMINI_API_KEY": ""}), patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(main(["--live"]), 2)
+
+
+def configuration():
+    dependencies = {}
+    for package in ("httpx", "pydantic", "google-genai"):
+        try:
+            dependencies[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            dependencies[package] = "MISSING"
+    return {"python": platform.python_version(), "required_runtime": "3.11",
+            "dependencies": dependencies,
+            "keys": {key: "PRESENT" if os.getenv(key, "").strip() else "MISSING"
+                     for key in ("SARVAM_API_KEY", "GEMINI_API_KEY")}}
+
+
+def live_preflight(include_audio, folder):
+    config = configuration()
+    errors = [f"Set {key} in the local environment." for key, status in config["keys"].items() if status == "MISSING"]
+    errors += [f"Install {key}." for key, status in config["dependencies"].items() if status == "MISSING"]
+    pydantic_version = config["dependencies"]["pydantic"]
+    if pydantic_version != "MISSING" and not pydantic_version.startswith("2."):
+        errors.append("Install Pydantic 2.")
+    files = []
+    if include_audio:
+        if not folder:
+            errors.append("Full live verification requires --audio-dir with 01–10 recordings; use --list-phrases.")
+        else:
+            directory = Path(folder)
+            for index in range(1, 11):
+                matches = [directory / f"{index:02d}{ext}" for ext in (".wav", ".webm", ".ogg", ".mp3", ".m4a")
+                           if (directory / f"{index:02d}{ext}").is_file()]
+                if len(matches) != 1:
+                    errors.append(f"Provide exactly one recording {index:02d} (.wav/.webm/.ogg/.mp3/.m4a).")
+                    continue
+                path = matches[0]
+                try:
+                    if path.stat().st_size == 0:
+                        raise ValueError("empty")
+                    if path.suffix == ".wav":
+                        with wave.open(str(path), "rb") as recording:
+                            frames = recording.getnframes()
+                            if not 0 < frames / recording.getframerate() <= 30:
+                                raise ValueError("duration")
+                            expected = frames * recording.getsampwidth() * recording.getnchannels()
+                            if len(recording.readframes(frames)) != expected:
+                                raise ValueError("truncated")
+                except (OSError, ValueError, wave.Error, EOFError):
+                    errors.append(f"Recording {index:02d} is empty, unreadable, truncated, or exceeds 30 seconds.")
+                    continue
+                files.append(path)
+    return errors, files
+
+
+class SafeTestResult(unittest.TextTestResult):
+    """Report failure identifiers; never print provider exception bodies or keys."""
+    def _exc_info_to_string(self, err, test):
+        return f"{err[0].__name__}: {test.id()} failed; no provider payloads or credentials are included."
+
+
+def load_tests(loader, tests, pattern):
+    # unittest discovery always stays offline, even if the shell contains real keys.
+    return offline_suite(loader)
+
+
+def offline_suite(loader):
+    classes = (KeylessParserTests, PipelineTests, SarvamTransportTests, GeminiSDKTests, RunnerTests)
+    return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
+
+
+def main(argv=None):
+    global LIVE_ENABLED, LIVE_AUDIO_FILES
+    parser = argparse.ArgumentParser(description="Koottam Branch 2 verification. Default: offline, no remote calls.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--live", action="store_true", help="Real STT + Gemini + TTS; requires ten recordings and both keys")
+    modes.add_argument("--live-text", action="store_true", help="Real Gemini + TTS only; explicitly excludes STT verification")
+    modes.add_argument("--check-config", action="store_true", help="Show dependencies and key presence without secret values")
+    modes.add_argument("--list-phrases", action="store_true", help="Print the ten recording prompts")
+    parser.add_argument("--audio-dir", default=os.getenv("KOOTTAM_TEST_AUDIO_DIR"))
+    parser.add_argument("--report", type=Path, help="Write a JSON result with verification scope")
+    args = parser.parse_args(argv)
+    if args.check_config:
+        print(json.dumps(configuration(), indent=2))
+        return 0
+    if args.list_phrases:
+        print("Record natural Malayalam/Manglish speech, one phrase per file, under 30 seconds each.")
+        for index, (phrase, _, _) in enumerate(PHRASES, 1):
+            print(f"{index:02d}.wav (or .webm/.ogg/.mp3/.m4a): {phrase}")
+        return 0
+    scope = "live_audio_text" if args.live else "live_text_only" if args.live_text else "offline"
+    report = {"scope": scope, "configuration": configuration(), "stt_verified": False, "remote_providers_verified": False}
+    if args.live or args.live_text:
+        errors, files = live_preflight(args.live, args.audio_dir)
+        if errors:
+            for error in errors:
+                print(error, file=sys.stderr)
+            report.update(status="preflight_failed", errors=errors, tests_run=0)
+            if args.report:
+                args.report.write_text(json.dumps(report, indent=2) + "\n")
+            return 2
+        LIVE_ENABLED, LIVE_AUDIO_FILES = True, files
+        names = ["test_ten_live_text_phrases", "test_live_defaults_remarks_and_commands"]
+        if args.live:
+            names.append("test_ten_recorded_phrases")
+        suite = unittest.TestSuite(LiveProviderTests(name) for name in names)
+    else:
+        suite = offline_suite(unittest.defaultTestLoader)
+    started = time.monotonic()
+    try:
+        result = unittest.TextTestRunner(verbosity=2, resultclass=SafeTestResult).run(suite)
+    finally:
+        LIVE_ENABLED, LIVE_AUDIO_FILES = False, []
+    success = result.wasSuccessful() and (not result.skipped if scope != "offline" else True)
+    report.update(status="passed" if success else "failed", tests_run=result.testsRun,
+                  failures=[t.id() for t, _ in result.failures], errors=[t.id() for t, _ in result.errors],
+                  skipped=[t.id() for t, _ in result.skipped], seconds=round(time.monotonic() - started, 3),
+                  stt_verified=bool(args.live and success), remote_providers_verified=bool(scope != "offline" and success))
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+    return 0 if success else 1
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    raise SystemExit(main())
