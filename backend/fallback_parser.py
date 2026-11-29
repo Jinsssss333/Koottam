@@ -173,7 +173,7 @@ def _parse_items(text: str, rules: dict) -> list[dict]:
     return normalize_items(raw, rules)
 
 
-def _draft_command(text: str, members: list[str], rules: dict, draft: dict) -> dict | None:
+def parse_draft_command(text: str, members: list[str], rules: dict, draft: dict) -> dict | None:
     normalized = re.sub(r"[^\w ]", " ", text.lower()).strip()
     normalized = " ".join(normalized.split())
     base = empty_result(text)
@@ -213,7 +213,7 @@ def parse_manglish(text: str | None, members: list[str], rules: dict[str, Any], 
     if not transcript:
         return base
     if active_draft is not None:
-        command = _draft_command(transcript, members, rules, active_draft)
+        command = parse_draft_command(transcript, members, rules, active_draft)
         if command is not None:
             return command
     parts = re.split(r"\bremark\b\s*[:,-]?\s*", transcript, maxsplit=1, flags=re.I)
