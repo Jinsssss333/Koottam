@@ -171,6 +171,50 @@ class KeylessParserTests(unittest.TestCase):
         loan = parse_manglish("Beena 5000 loan", MEMBERS, custom)["items"][0]
         self.assertEqual((loan["monthly_interest"], loan["monthly_installment"]), (100, 600))
 
+    def test_punctuation_grouping_and_spoken_tenure(self):
+        cases = [
+            ("Leela deposit 300.", [300]),
+            ("Leela .50 deposit", [0.5]),
+            ("Leela 1,00,000 deposit", [100000]),
+            ("Leela 1,234,567.89 deposit", [1234567.89]),
+            ("Leela 200 cash deposit", [200]),
+            ("Mini vannilla pizha", [10]),
+            ("Leela two hundred and fifty deposit", [250]),
+            ("Leela thirty-five deposit", [35]),
+            ("Leela deposit 200, fine 10.", [200, 10]),
+        ]
+        for phrase, amounts in cases:
+            with self.subTest(phrase=phrase):
+                result = parse_manglish(phrase, MEMBERS, RULES)
+                self.assertEqual(result["intent"], "new_entry")
+                self.assertEqual([i["amount"] for i in result["items"]], amounts)
+                self.assertNotIn("e+", result["readback_text"])
+        result = parse_manglish("Beena five thousand loan five months", MEMBERS, RULES)
+        self.assertEqual(result["items"][0]["tenure_months"], 5)
+        self.assertEqual(result["items"][0]["monthly_installment"], 1050)
+        result = parse_manglish("Leela 1234567.89 deposit", MEMBERS, RULES)
+        self.assertIn("1234567.89 rupees", result["readback_text"])
+
+    def test_unsafe_statements_are_not_converted_to_defaults(self):
+        for phrase in ["Leela 200 deposit and Beena 300 deposit", "Leela did not deposit 200",
+                       "Leela minus 200 deposit", "Leela 2e3 deposit", "Leela 1.2.3 deposit",
+                       "Leela 12,34 deposit", "Leela half deposit", "Leela 50% deposit",
+                       "Leela two three deposit", "Beena 5000 loan half month"]:
+            with self.subTest(phrase=phrase):
+                result = parse_manglish(phrase, MEMBERS, RULES)
+                self.assertEqual(result["intent"], "unclear")
+                self.assertEqual(result["items"], [])
+
+    def test_correction_punctuation_and_invalid_draft(self):
+        draft = parse_manglish("Leela deposit", MEMBERS, RULES)
+        edited = parse_manglish("No, 300.", MEMBERS, RULES, draft)
+        self.assertEqual(edited["items"][0]["amount"], 300)
+        edited = parse_manglish("change amount to two hundred and fifty", MEMBERS, RULES, draft)
+        self.assertEqual(edited["items"][0]["amount"], 250)
+        for phrase in ["No, 1.2.3", "No, -200", "No, half", "No, 50%"]:
+            self.assertEqual(parse_manglish(phrase, MEMBERS, RULES, draft)["intent"], "unclear")
+        self.assertEqual(parse_manglish("correct", MEMBERS, RULES, [draft])["intent"], "unclear")
+
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyless_pipeline_never_contacts_providers(self):
