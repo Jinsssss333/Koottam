@@ -220,6 +220,23 @@ class BackendTests(unittest.TestCase):
         response=self.client.post('/api/voice/parse',files={'audio':('large.wav',b'0'*(10*1024*1024+1),'audio/wav')})
         self.assertEqual(response.status_code,413)
 
+    def test_csv_uses_india_date_for_legacy_utc_rows(self):
+        self.start()
+        self.confirm(self.parse('Leela 200 deposit'))
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE transactions SET created_at='2026-11-29T20:30:00+00:00'")
+        rows = list(csv.reader(io.StringIO(self.client.get('/api/export/csv').text)))
+        self.assertEqual(rows[1][0], '2026-11-30')
+
+    def test_newer_schema_is_not_silently_downgraded(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute('PRAGMA user_version=2')
+        with self.assertRaisesRegex(RuntimeError, 'newer'):
+            db.init_db()
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM members').fetchone()[0], 10)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

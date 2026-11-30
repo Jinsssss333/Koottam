@@ -16,7 +16,7 @@ DB_PATH = None
 
 
 class MeetingConflict(ValueError):
-    pass
+    """Operation conflicts with the current meeting lifecycle."""
 
 GROUP_NAME = "Sreelekshmi NHG"
 GROUP_WARD = "Ward 14, Ernakulam, Kerala"
@@ -79,6 +79,8 @@ def get_conn(write: bool = False):
 
 def init_db() -> None:
     with get_conn(write=True) as conn:
+        if conn.execute("PRAGMA user_version").fetchone()[0] > 1:
+            raise RuntimeError("Database schema is newer than this backend supports")
         cur = conn.cursor()
 
         cur.execute(

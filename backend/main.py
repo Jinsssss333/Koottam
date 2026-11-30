@@ -5,8 +5,10 @@ import io
 import json
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Literal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -241,7 +243,11 @@ def export_lokos_csv():
     )
 
     for tx in transactions:
-        date_str = tx["created_at"][:10] if tx["created_at"] else ""
+        # Legacy rows were stored in UTC; export their local meeting date too.
+        timestamp = datetime.fromisoformat(tx["created_at"])
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        date_str = timestamp.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
         writer.writerow(
             [
                 date_str,
