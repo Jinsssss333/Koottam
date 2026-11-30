@@ -8,6 +8,7 @@ import {
 
 export default function TopBar({
   state,
+  onOverview,
   onRules,
   onReset,
   busy,
@@ -34,6 +35,14 @@ export default function TopBar({
             <span>
               koottam<span className="brand-dot">.</span>
             </span>
+          </a>
+          <a
+            className="overview-return"
+            href={busy ? undefined : "/"}
+            aria-disabled={busy || undefined}
+            onClick={busy ? undefined : onOverview}
+          >
+            ← Overview
           </a>
           {!idle && <span className="meeting-group">{state.group_name}</span>}
         </div>

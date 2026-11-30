@@ -19,8 +19,8 @@ folder also named Koottam).
 docker compose up --build
 ```
 
-No `.env` or API keys are required. Open <http://localhost:3000> for the meeting
-screen (no sign-in). API: <http://localhost:8000>; Swagger:
+No `.env` or API keys are required. Open <http://localhost:3000> for the overview. **Start weekly meeting** opens
+the workspace at `/meeting` and starts or resumes the meeting. API: <http://localhost:8000>; Swagger:
 <http://localhost:8000/docs>. SQLite lives at `/app/data/koottam.db` in the
 `koottam_data` volume and survives restarts. `docker compose down` keeps it.
 The frontend proxies `/api` to the backend; provider keys stay on the backend.
@@ -72,6 +72,7 @@ commands make billable calls. Keep recordings and keys outside Git.
 
 ## API contract
 
+- `GET /api/rules` returns the current group presets shown on the overview.
 - `GET /api/state` provides members, current meeting transactions, totals, rules,
   mode, and Panchasutra checks. `meeting_id` and `has_pending_draft` are additive
   fields for the meeting UI.

@@ -118,6 +118,15 @@ a {
   font-size: 19px;
   line-height: 20px;
 }
+.overview-return {
+  display: inline-flex;
+  color: #dadada;
+  font-size: 12px;
+  line-height: 24px;
+}
+.overview-return:hover {
+  text-decoration: underline;
+}
 .meeting-group {
   display: block;
   margin-top: 4px;
@@ -246,7 +255,7 @@ h1 {
   margin-right: 15px;
   color: #aaa;
 }
-main {
+.app-shell > main {
   --top-offset: 0px;
   padding-inline: 22px;
 }
@@ -1181,7 +1190,7 @@ label input {
   .meeting-header .header-actions button span {
     display: inline;
   }
-  main {
+  .app-shell > main {
     display: grid;
     grid-template-columns: minmax(0, 9fr) minmax(0, 11fr);
     align-items: start;
@@ -1238,7 +1247,7 @@ label input {
   }
 }
 @media (max-width: 360px) {
-  main {
+  .app-shell > main {
     padding-inline: 15px;
   }
   .hero {

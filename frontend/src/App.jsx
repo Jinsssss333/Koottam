@@ -42,7 +42,7 @@ function savedDraft(state) {
     return null;
   }
 }
-export default function App() {
+export default function App({ startOnEntry, onOverview }) {
   const [state, setState] = useState(null);
   const [draft, setDraft] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -99,9 +99,19 @@ export default function App() {
   useEffect(() => {
     const controller = new AbortController();
     request("/state", { signal: controller.signal })
-      .then((next) => {
-        updateState(next);
-        updateDraft(savedDraft(next), next.meeting_id);
+      .then(async (next) => {
+        if (controller.signal.aborted) return;
+        if (startOnEntry && next.meeting_status !== "active") {
+          const result = await request("/meeting/start", {
+            method: "POST",
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) return;
+          openMeetingRecap(result);
+        } else {
+          updateState(next);
+          updateDraft(savedDraft(next), next.meeting_id);
+        }
       })
       .catch((e) => {
         if (e.name !== "AbortError") setError(e.message);
@@ -216,16 +226,19 @@ export default function App() {
       await refresh();
       setNotice("Draft discarded. Nothing was saved.");
     });
+  function openMeetingRecap(result) {
+    updateState(result.state);
+    updateDraft(savedDraft(result.state), result.state.meeting_id);
+    setTranscript("");
+    setRecap(result);
+    setModal(null);
+    audio.play(result.summary_text, result.audio_base64);
+  }
   const meeting = (action) =>
     run(async () => {
       audio.stop();
       const result = await request(`/meeting/${action}`, { method: "POST" });
-      updateState(result.state);
-      updateDraft(null);
-      setTranscript("");
-      setRecap(result);
-      setModal(null);
-      audio.play(result.summary_text, result.audio_base64);
+      openMeetingRecap(result);
     });
   const selectMember = (member) => {
     const next = {
@@ -265,6 +278,9 @@ export default function App() {
   if (!state)
     return (
       <div className="app-shell loading-screen">
+        <a href="/" onClick={onOverview}>
+          ← Overview
+        </a>
         <span className="loading-brand">koottam.</span>
         {error ? (
           <>
@@ -288,6 +304,7 @@ export default function App() {
         Skip to meeting
       </a>
       <TopBar
+        onOverview={onOverview}
         state={state}
         busy={disabled}
         muted={audio.muted}
