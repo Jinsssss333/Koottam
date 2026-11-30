@@ -126,8 +126,8 @@ export default function Overview({ rules, sourceUrl, onEnter }) {
               </span>
               <span>
                 <a
-                  href="https://nirdpr.org.in/nird_docs/rss/rs070120.pdf"
-                  title="86 lakh SHGs reached by bank linkage, March 2017"
+                  href="https://sansad.in/getFile/loksabhaquestions/annex/1712/AU3152.pdf?source=pqals"
+                  title="86.18 lakh DAY-NRLM groups, July 2023"
                 >
                   <strong>86L</strong> India SHGs
                 </a>
