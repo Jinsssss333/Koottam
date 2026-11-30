@@ -39,6 +39,7 @@ export default function App() {
   const [draft, setDraft] = useState(null);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [editingDraft, setEditingDraft] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [modal, setModal] = useState(null);
@@ -50,6 +51,16 @@ export default function App() {
   const lock = useRef(false);
   const audio = useAudioPlayer();
   const draftRef = useRef(null);
+  const draftPanel = useRef(null);
+  useEffect(() => {
+    if (draft)
+      draftPanel.current?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ? "instant"
+          : "smooth",
+        block: "start",
+      });
+  }, [draft]);
   const stateRef = useRef(null);
   function updateState(next) {
     stateRef.current = next;
@@ -371,28 +382,32 @@ export default function App() {
           </div>
         )}
         {draft && (
-          <ConfirmationCard
-            key={`${draft.transcript}-${draft.readback_text}`}
-            draft={draft}
-            members={state.members}
-            busy={disabled || uncertain}
-            onConfirm={() => run(() => commit())}
-            onCancel={cancelDraft}
-            onSelect={selectMember}
-            onEdit={editDraft}
-            onRetry={() => {
-              setRetryToken((v) => v + 1);
-              document
-                .getElementById("voice-section")
-                ?.scrollIntoView({ behavior: "smooth", block: "center" });
-            }}
-            onRead={() => readDraft(draft)}
-          />
+          <div ref={draftPanel} className="draft-anchor">
+            <ConfirmationCard
+              key={`${draft.transcript}-${draft.readback_text}`}
+              draft={draft}
+              members={state.members}
+              busy={disabled || uncertain}
+              onConfirm={() => run(() => commit())}
+              onCancel={cancelDraft}
+              onSelect={selectMember}
+              onEdit={editDraft}
+              onRetry={() => {
+                setRetryToken((v) => v + 1);
+                document
+                  .getElementById("voice-section")
+                  ?.scrollIntoView({ behavior: "smooth", block: "center" });
+              }}
+              onRead={() => readDraft(draft)}
+              onEditingChange={setEditingDraft}
+            />
+          </div>
         )}
         <div id="voice-section">
           <VoiceRecorder
             active={
               state.meeting_status === "active" &&
+              !editingDraft &&
               !(state.has_pending_draft && !draft) &&
               !uncertain
             }

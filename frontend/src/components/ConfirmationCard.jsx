@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Pencil, Volume2, X, Mic, ArrowRight } from "lucide-react";
 import { labels, money } from "../api";
 export default function ConfirmationCard({
@@ -11,8 +11,13 @@ export default function ConfirmationCard({
   onEdit,
   onRetry,
   onRead,
+  onEditingChange,
 }) {
   const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    onEditingChange(editing);
+    return () => onEditingChange(false);
+  }, [editing, onEditingChange]);
   const [items, setItems] = useState(draft.items);
   const [member, setMember] = useState(draft.member || "");
   const [remark, setRemark] = useState(draft.remark || "");

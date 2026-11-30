@@ -1136,3 +1136,7 @@ label input {
   color: #776b55;
   margin-top: 12px;
 }
+
+.draft-anchor {
+  scroll-margin-top: 150px;
+}
