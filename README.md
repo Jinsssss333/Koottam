@@ -4,11 +4,12 @@ A voice-first meeting ledger for Kudumbashree neighbourhood groups. Malayalam
 and English speech prepares thrift, loan, repayment, fine, and trip-fund drafts.
 Every financial entry requires a separate confirmation before it reaches the ledger.
 
-The merged backend is on `feat/backend`. Feature pull requests target `dev`;
+The integrated meeting UI is on `feat/frontend`, branched from `dev` with the
+verified `feat/backend` commits included. Feature pull requests target `dev`;
 validated releases move from `dev` to `main`. The product contract is in
-[KOOTTAM_SPEC.md](KOOTTAM_SPEC.md). The frontend is the next phase.
+[KOOTTAM_SPEC.md](KOOTTAM_SPEC.md). The frontend uses React 18, Vite, and Tailwind with a monochrome mobile layout.
 
-## Start the backend
+## Start the app
 
 Open `Koottam.code-workspace`, or open the folder containing this README and
 `docker-compose.yml`. This is the Git root (the checkout may be inside another
@@ -18,10 +19,13 @@ folder also named Koottam).
 docker compose up --build
 ```
 
-No `.env` or API keys are required. API: <http://localhost:8000>; Swagger:
+No `.env` or API keys are required. Open <http://localhost:3000> for the meeting
+screen (no sign-in). API: <http://localhost:8000>; Swagger:
 <http://localhost:8000/docs>. SQLite lives at `/app/data/koottam.db` in the
 `koottam_data` volume and survives restarts. `docker compose down` keeps it.
-There is no frontend service or page on port 3000 yet.
+The frontend proxies `/api` to the backend; provider keys stay on the backend.
+Use localhost or HTTPS for microphone access. Opening a plain HTTP LAN address
+on another phone does not grant microphone access.
 
 For live speech, copy `.env.example` to `.env`, set `SARVAM_API_KEY` and
 `GEMINI_API_KEY` locally, then recreate the service with `docker compose up -d`.
@@ -66,7 +70,7 @@ recordings listed by `--list-phrases` and tests STT without a text backup. Missi
 keys/files fail preflight; a skipped test cannot count as a live pass. These
 commands make billable calls. Keep recordings and keys outside Git.
 
-## Frontend API contract
+## API contract
 
 - `GET /api/state` provides members, current meeting transactions, totals, rules,
   mode, and Panchasutra checks. `meeting_id` and `has_pending_draft` are additive
@@ -123,3 +127,56 @@ version; the current seed/reset workflow is intended for the hackathon demo.
 Gemini extraction uses `gemini-3.5-flash-lite`, verified with the configured key.
 The originally specified 2.5 Flash returned 404; 3.8 Flash returned 503 under
 high demand. Flash Lite preserves the same structured draft and validation flow.
+
+## Using the meeting screen
+
+1. Start a meeting to hear the opening recap.
+2. Tap the microphone, choose a sample, or type an entry. Live recording stops
+   after two seconds of silence following speech (28-second maximum). Keyless
+   microphone input uses browser speech recognition when supported; text and
+   samples work without it. Browser recognition may require internet access.
+3. Review the unsaved card. Choose the correct member if a name is ambiguous.
+   Edit amounts/categories and review the recalculated draft, or say a correction.
+4. Confirm with the button or say “sheri” while a reviewed draft is open. Inline
+   edits must be reviewed before voice confirmation is available.
+5. Use Entries/Members to switch ledger views. Undo reverses the last whole
+   batch; CSV downloads the current meeting. Speak Summary does not close it.
+6. Close the meeting to hear the final recap. A new meeting retains member
+   balances and trip savings while starting fresh bank totals.
+
+Drafts survive same-tab refresh through session storage. If that storage is
+unavailable, the server's pending flag offers a discard/retry recovery. After an
+uncertain confirmation response, refresh and inspect the ledger before retrying.
+Group rules and the destructive demo reset are available in the header.
+
+## Frontend development and browser checks
+
+With the backend running on port 8000:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+`npm run build` creates the production bundle; `npm run format:check` checks
+source formatting. Docker serves the bundle using Nginx on port 3000.
+
+The browser suite uses a **separate keyless test database** and port 13000. It
+resets that test database before each scenario; never point it at real records.
+From the repository root:
+
+```bash
+docker compose -f docker-compose.test.yml -p koottam-ui-check up --build -d --wait
+cd frontend
+npm ci
+npx playwright install chromium --no-shell
+npm run test:e2e
+cd ..
+docker compose -f docker-compose.test.yml -p koottam-ui-check down --volumes
+```
+
+Tests exercise the real Docker frontend/API/SQLite flow: drafts before saves,
+loan calculations, trip-fund separation, undo, CSV, meeting rollover, rules,
+name selection, edits, refresh recovery, and an interrupted confirmation.
+Microphone/STT accuracy still needs human Manglish recordings on real devices.
