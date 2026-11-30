@@ -320,7 +320,7 @@ export default function App({ startOnEntry, onOverview }) {
       />
       <main id="main" className="pb-28">
         <div className="meeting-workspace">
-          <Readiness score={state.panchasutra} />
+          <Readiness state={state} />
           <Totals totals={state.totals} />
           <div className="meeting-control">
             <div>

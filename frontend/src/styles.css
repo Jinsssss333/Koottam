@@ -296,8 +296,34 @@ h2 {
   gap: 6px;
   margin-top: 16px;
 }
-.readiness-track > div {
+.readiness-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.readiness-track > button {
+  min-height: 48px;
+  padding-block: 7px;
   text-align: center;
+  border-radius: 3px;
+}
+.readiness-track > button:hover,
+.readiness-track > button[aria-expanded="true"] {
+  background: var(--subtle);
+}
+.readiness-track > button[aria-expanded="true"] > span:nth-child(2) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.readiness-detail {
+  padding: 10px 12px;
+  margin-top: 6px;
+  border-inline-start: 2px solid var(--ink);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.readiness-detail p {
+  color: var(--muted);
 }
 .score-line {
   height: 5px;
