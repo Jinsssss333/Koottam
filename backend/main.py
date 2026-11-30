@@ -272,6 +272,11 @@ def export_lokos_csv():
     )
 
 
+@app.get("/api/rules")
+def read_rules() -> dict[str, float]:
+    return db.get_rules()
+
+
 @app.put("/api/rules")
 def put_rules(payload: RulesUpdateRequest):
     db.update_rules(payload.model_dump(exclude_none=True))

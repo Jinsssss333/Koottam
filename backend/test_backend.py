@@ -54,6 +54,22 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_overview_rules_are_available_before_start(self):
+        response = self.client.get('/api/rules')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), db.DEFAULT_RULES)
+        self.assertEqual(self.state()['meeting_status'], 'idle')
+
+    def test_overview_reads_updated_rules(self):
+        self.assertEqual(self.client.put('/api/rules', json={'attendance_fine': 15}).status_code, 200)
+        self.assertEqual(self.client.get('/api/rules').json()['attendance_fine'], 15)
+
+    def test_overview_trip_preset_is_separate_from_current_collections(self):
+        self.start()
+        state = self.confirm(self.parse('Suma 50 trip fund'))
+        self.assertEqual(state['totals']['trip_fund_total'], 1500)
+        self.assertEqual(self.client.get('/api/rules').json()['trip_fund_opening_balance'], 1450)
+
     def test_seed_health_and_openapi(self):
         self.assertEqual(self.client.get('/api/health').json(), {'status': 'ok', 'ai_mode': 'demo_fallback'})
         state = self.state()
