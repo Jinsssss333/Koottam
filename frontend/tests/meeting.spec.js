@@ -7,7 +7,7 @@ test.beforeEach(async ({ request, page, baseURL }) => {
     );
   const reset = await request.post("/api/reset");
   expect(reset.ok()).toBeTruthy();
-  await page.goto("/");
+  await page.goto("/meeting");
 });
 async function start(page) {
   await page
