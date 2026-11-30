@@ -17,11 +17,7 @@ export default function RulesModal({ rules, onClose, onSave, busy, error }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          onSave(
-            Object.fromEntries(
-              Object.entries(values).map(([k, v]) => [k, Number(v)]),
-            ),
-          );
+          onSave(values);
         }}
       >
         {fields.map(([key, label, unit]) => (

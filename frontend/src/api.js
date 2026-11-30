@@ -58,8 +58,72 @@ export function parseEntry({ text, audio, draft }) {
           ? "recording.ogg"
           : "recording.webm",
     );
-  if (draft) body.append("active_draft_json", JSON.stringify(draft));
+  if (draft) {
+    const { ai_mode, member, needs_disambiguation, items, remark } = draft;
+    // Readback audio can exceed the API's active_draft_json size limit.
+    body.append(
+      "active_draft_json",
+      JSON.stringify({ ai_mode, member, needs_disambiguation, items, remark }),
+    );
+  }
   return request("/voice/parse", { method: "POST", body });
+}
+function optionalNumber(value, label, whole = false) {
+  if (value == null) return value;
+  const number =
+    typeof value === "string" && value.trim() ? Number(value) : value;
+  if (!Number.isFinite(number) || (whole && !Number.isSafeInteger(number)))
+    throw new Error(
+      `${label} must be ${whole ? "a whole number" : "a number"}.`,
+    );
+  return number;
+}
+export async function confirmTransaction({ member, items, remark }) {
+  return request("/transactions/confirm", {
+    method: "POST",
+    body: {
+      member,
+      items: items.map((item) => ({
+        type: item.type,
+        amount: optionalNumber(item.amount, "Amount"),
+        tenure_months: optionalNumber(item.tenure_months, "Tenure", true),
+        monthly_interest: optionalNumber(
+          item.monthly_interest,
+          "Monthly interest",
+        ),
+        monthly_installment: optionalNumber(
+          item.monthly_installment,
+          "Monthly installment",
+        ),
+        confidence: item.confidence,
+      })),
+      remark,
+    },
+  });
+}
+export async function updateRules(rules) {
+  return request("/rules", {
+    method: "PUT",
+    body: {
+      weekly_thrift_default: optionalNumber(
+        rules.weekly_thrift_default,
+        "Weekly thrift",
+      ),
+      attendance_fine: optionalNumber(rules.attendance_fine, "Attendance fine"),
+      loan_interest_monthly_pct: optionalNumber(
+        rules.loan_interest_monthly_pct,
+        "Monthly loan interest",
+      ),
+      late_repayment_fine: optionalNumber(
+        rules.late_repayment_fine,
+        "Late repayment fine",
+      ),
+      trip_fund_opening_balance: optionalNumber(
+        rules.trip_fund_opening_balance,
+        "Trip opening balance",
+      ),
+    },
+  });
 }
 export const money = (value) =>
   new Intl.NumberFormat("en-IN", {

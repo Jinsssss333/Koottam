@@ -4,7 +4,9 @@ import { labels, money } from "../api";
 export default function ConfirmationCard({
   draft,
   members,
+  loanInterestRate,
   busy,
+  muted,
   onConfirm,
   onCancel,
   onSelect,
@@ -37,16 +39,22 @@ export default function ConfirmationCard({
           ? "Who did you mean?"
           : draft.member || "Choose a member"}
       </h2>
-      {draft.needs_disambiguation && (
-        <div className="name-options">
-          {draft.candidate_members.map((name) => (
-            <button disabled={busy} key={name} onClick={() => onSelect(name)}>
-              {name}
-              <ArrowRight size={16} />
-            </button>
-          ))}
-        </div>
-      )}
+      {!editing &&
+        draft.needs_disambiguation === true &&
+        draft.candidate_members.length > 0 && (
+          <div
+            className="name-options"
+            role="group"
+            aria-label="Choose a member"
+          >
+            {draft.candidate_members.map((name) => (
+              <button disabled={busy} key={name} onClick={() => onSelect(name)}>
+                {name}
+                <ArrowRight size={16} />
+              </button>
+            ))}
+          </div>
+        )}
       {editing ? (
         <form
           onSubmit={(e) => {
@@ -156,29 +164,43 @@ export default function ConfirmationCard({
         <>
           <div className="draft-items">
             {draft.items.map((item, i) => (
-              <div key={i} className="draft-item">
+              <div
+                key={i}
+                className={`draft-item${item.confidence === "low" ? " border-dashed" : ""}`}
+              >
                 <div className="section-line">
                   <span>
                     {labels[item.type]}
                     {item.confidence === "low" && (
-                      <small className="low-confidence">Check amount</small>
+                      <small className="low-confidence">Verify</small>
                     )}
                   </span>
                   <strong>{money(item.amount)}</strong>
                 </div>
                 {item.type === "internal_loan" && (
-                  <p>
-                    {item.tenure_months} months · {money(item.monthly_interest)}{" "}
-                    interest/mo
-                    <br />
-                    <b>{money(item.monthly_installment)}</b> monthly installment
-                  </p>
+                  <dl className="loan-breakdown">
+                    <dt>Tenure</dt>
+                    <dd>
+                      {item.tenure_months}{" "}
+                      {item.tenure_months === 1 ? "month" : "months"}
+                    </dd>
+                    <dt>Monthly interest</dt>
+                    <dd>
+                      {loanInterestRate}%/mo · {money(item.monthly_interest)}/mo
+                    </dd>
+                    <dt>Monthly installment (EMI)</dt>
+                    <dd>{money(item.monthly_installment)}/mo</dd>
+                  </dl>
                 )}
               </div>
             ))}
           </div>
           {draft.remark && <p className="remark">Remark: {draft.remark}</p>}
-          <button className="readback" onClick={onRead} disabled={busy}>
+          <button
+            className="readback"
+            onClick={onRead}
+            disabled={busy || muted}
+          >
             <Volume2 size={17} />
             <span>Read aloud</span>
           </button>

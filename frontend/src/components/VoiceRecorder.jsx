@@ -13,12 +13,6 @@ const samples = [
   "Suma, 50 trip fund",
   "Radha, 500 loan return, remark paid late",
 ];
-const shortSamples = [
-  "Leela · ₹200 + fine",
-  "Beena · ₹5,000 loan",
-  "Suma · ₹50 trip fund",
-  "Radha · ₹500 repayment",
-];
 export default function VoiceRecorder({
   active,
   busy,
@@ -40,6 +34,12 @@ export default function VoiceRecorder({
   const input = useRef(null);
   const callbacks = useRef({ onSubmit, onRecording, onError });
   callbacks.current = { onSubmit, onRecording, onError };
+  function submitText(value) {
+    const phrase = value.trim();
+    if (!phrase || !active || busy) return;
+    onSubmit({ text: phrase });
+    setText("");
+  }
   function cleanup() {
     const r = resources.current;
     clearInterval(r.timer);
@@ -301,6 +301,20 @@ export default function VoiceRecorder({
           "TAP TO TALK"
         )}
       </div>
+      {!draft && (
+        <div className="sample-chips" role="group" aria-label="Sample entries">
+          {samples.map((phrase) => (
+            <button
+              key={phrase}
+              type="button"
+              disabled={!active || busy}
+              onClick={() => submitText(phrase)}
+            >
+              {phrase}
+            </button>
+          ))}
+        </div>
+      )}
       {(interim || transcript) && (
         <div className="transcript" aria-live="polite">
           <AudioLines size={16} />
@@ -311,10 +325,7 @@ export default function VoiceRecorder({
         className="text-entry"
         onSubmit={(e) => {
           e.preventDefault();
-          if (text.trim() && active && !busy) {
-            onSubmit({ text: text.trim() });
-            setText("");
-          }
+          submitText(text);
         }}
       >
         <input
@@ -334,23 +345,6 @@ export default function VoiceRecorder({
           <ArrowUp size={21} />
         </button>
       </form>
-      {!draft && (
-        <>
-          <div className="sample-label">A LITTLE HELP TO GET STARTED</div>
-          <div className="sample-grid">
-            {samples.map((phrase, i) => (
-              <button
-                key={phrase}
-                disabled={!active || busy}
-                onClick={() => onSubmit({ text: phrase })}
-              >
-                {shortSamples[i]}
-                <span>↗</span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
     </section>
   );
 }

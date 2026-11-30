@@ -11,7 +11,15 @@ import {
   X,
   AlertCircle,
 } from "lucide-react";
-import { request, parseEntry, money, labels, draftReadback } from "./api";
+import {
+  request,
+  parseEntry,
+  confirmTransaction,
+  updateRules,
+  money,
+  labels,
+  draftReadback,
+} from "./api";
 import { useAudioPlayer } from "./hooks/useAudioPlayer";
 import TopBar from "./components/TopBar";
 import Readiness from "./components/Readiness";
@@ -48,17 +56,25 @@ export default function App() {
   const [recap, setRecap] = useState(null);
   const [retryToken, setRetryToken] = useState(0);
   const [uncertain, setUncertain] = useState(false);
+  const [recentBatchIds, setRecentBatchIds] = useState([]);
+  const highlightTimers = useRef(new Set());
   const lock = useRef(false);
   const audio = useAudioPlayer();
   const draftRef = useRef(null);
   const draftPanel = useRef(null);
+  useEffect(() => {
+    const timers = highlightTimers.current;
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, []);
   useEffect(() => {
     if (draft)
       draftPanel.current?.scrollIntoView({
         behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
           ? "instant"
           : "smooth",
-        block: "start",
+        block: window.matchMedia("(min-width: 1024px)").matches
+          ? "nearest"
+          : "start",
       });
   }, [draft]);
   const stateRef = useRef(null);
@@ -150,11 +166,14 @@ export default function App() {
       );
     audio.stop();
     try {
-      const result = await request("/transactions/confirm", {
-        method: "POST",
-        body: { member: next.member, items: next.items, remark: next.remark },
-      });
+      const result = await confirmTransaction(next);
       updateState(result);
+      setRecentBatchIds((ids) => [...ids, result.batch_id]);
+      const timer = window.setTimeout(() => {
+        highlightTimers.current.delete(timer);
+        setRecentBatchIds((ids) => ids.filter((id) => id !== result.batch_id));
+      }, 2000);
+      highlightTimers.current.add(timer);
       updateDraft(null);
       setNotice(`${next.member}’s entry is in the ledger.`);
     } catch (e) {
@@ -186,10 +205,15 @@ export default function App() {
     });
   const cancelDraft = () =>
     run(async () => {
-      await parseEntry({ text: "cancel", draft: draftRef.current || {} });
-      updateDraft(null);
+      const result = await parseEntry({
+        text: "cancel",
+        draft: draftRef.current ?? {},
+      });
+      if (result.intent !== "cancel")
+        throw new Error("Could not discard the draft. Please try again.");
       audio.stop();
-      updateState(await request("/state"));
+      updateDraft(null);
+      await refresh();
       setNotice("Draft discarded. Nothing was saved.");
     });
   const meeting = (action) =>
@@ -259,13 +283,15 @@ export default function App() {
       </div>
     );
   return (
-    <div className="app-shell">
+    <div className="app-shell mx-auto max-w-[480px] lg:max-w-6xl">
       <a className="skip-link" href="#main">
         Skip to meeting
       </a>
       <TopBar
         state={state}
         busy={disabled}
+        muted={audio.muted}
+        onMute={audio.toggleMute}
         onRules={() => {
           setDialogError("");
           setModal("rules");
@@ -275,156 +301,162 @@ export default function App() {
           setModal("reset");
         }}
       />
-      <main id="main">
-        <Readiness score={state.panchasutra} />
-        <Totals totals={state.totals} />
-        <div className="meeting-control">
-          <div>
-            <span
-              className={`status-dot ${state.meeting_status === "active" ? "active" : ""}`}
-            />
-            <span>
-              {state.meeting_status === "active"
-                ? `Meeting ${state.meeting_id} in progress`
-                : state.meeting_status === "ended"
-                  ? "Meeting closed · all accounted for"
-                  : "Ready when your group is"}
-            </span>
+      <main id="main" className="pb-28">
+        <div className="meeting-workspace">
+          <Readiness score={state.panchasutra} />
+          <Totals totals={state.totals} />
+          <div className="meeting-control">
+            <div>
+              <span
+                className={`status-dot ${state.meeting_status === "active" ? "active" : ""}`}
+              />
+              <span>
+                {state.meeting_status === "active"
+                  ? `Meeting ${state.meeting_id} in progress`
+                  : state.meeting_status === "ended"
+                    ? "Meeting closed · all accounted for"
+                    : "Ready when your group is"}
+              </span>
+            </div>
+            {state.meeting_status === "active" ? (
+              <button
+                disabled={disabled || pending}
+                onClick={() => setModal("end")}
+              >
+                End meeting <Square size={11} />
+              </button>
+            ) : (
+              <button
+                className="start-button"
+                disabled={disabled}
+                onClick={() => meeting("start")}
+              >
+                {busy
+                  ? "Starting…"
+                  : state.meeting_status === "ended"
+                    ? "New meeting"
+                    : "Start meeting"}
+                <ArrowRight size={15} />
+              </button>
+            )}
           </div>
-          {state.meeting_status === "active" ? (
-            <button
-              disabled={disabled || pending}
-              onClick={() => setModal("end")}
-            >
-              End meeting <Square size={11} />
-            </button>
-          ) : (
-            <button
-              className="start-button"
-              disabled={disabled}
-              onClick={() => meeting("start")}
-            >
-              {busy
-                ? "Starting…"
-                : state.meeting_status === "ended"
-                  ? "New meeting"
-                  : "Start meeting"}
-              <ArrowRight size={15} />
+          {error && (
+            <div className="alert error" role="alert">
+              <AlertCircle size={18} />
+              <div>
+                <p>{error}</p>
+                <button onClick={() => run(refresh)} disabled={disabled}>
+                  <RefreshCw size={13} />
+                  Refresh ledger
+                </button>
+              </div>
+              <button
+                className="dismiss"
+                aria-label="Dismiss error"
+                onClick={() => setError("")}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="alert notice" role="status">
+              <Check size={17} />
+              <p>{notice}</p>
+            </div>
+          )}
+          {audio.audioNotice && (
+            <p className="audio-notice" role="status">
+              {audio.audioNotice}
+            </p>
+          )}
+          {audio.speaking && (
+            <button className="speaking-indicator" onClick={audio.stop}>
+              <AudioIndicator />
+              Speaking to the group <Square size={10} /> Stop
             </button>
           )}
-        </div>
-        {error && (
-          <div className="alert error" role="alert">
-            <AlertCircle size={18} />
-            <div>
-              <p>{error}</p>
-              <button onClick={() => run(refresh)} disabled={disabled}>
-                <RefreshCw size={13} />
-                Refresh ledger
+          {recap && (
+            <details className="recap">
+              <summary>
+                {state.meeting_status === "ended"
+                  ? "Closing recap"
+                  : "Opening recap"}
+                <Volume2 size={14} />
+              </summary>
+              <p>{recap.summary_text}</p>
+              <button
+                onClick={() =>
+                  audio.play(recap.summary_text, recap.audio_base64)
+                }
+                disabled={recording || audio.muted}
+              >
+                Read aloud
               </button>
+            </details>
+          )}
+          {state.has_pending_draft && !draft && (
+            <div className="alert recovery">
+              <AlertCircle size={18} />
+              <div>
+                <strong>An unsaved draft needs attention.</strong>
+                <p>
+                  It may be open in another tab. Discard it here to continue, or
+                  return to that tab to confirm it.
+                </p>
+                <button onClick={cancelDraft} disabled={disabled}>
+                  Discard pending draft
+                </button>
+              </div>
             </div>
-            <button
-              className="dismiss"
-              aria-label="Dismiss error"
-              onClick={() => setError("")}
-            >
-              <X size={16} />
-            </button>
-          </div>
-        )}
-        {notice && (
-          <div className="alert notice" role="status">
-            <Check size={17} />
-            <p>{notice}</p>
-          </div>
-        )}
-        {audio.audioNotice && (
-          <p className="audio-notice" role="status">
-            {audio.audioNotice}
-          </p>
-        )}
-        {audio.speaking && (
-          <button className="speaking-indicator" onClick={audio.stop}>
-            <AudioIndicator />
-            Speaking to the group <Square size={10} /> Stop
-          </button>
-        )}
-        {recap && (
-          <details className="recap">
-            <summary>
-              {state.meeting_status === "ended"
-                ? "Closing recap"
-                : "Opening recap"}
-              <Volume2 size={14} />
-            </summary>
-            <p>{recap.summary_text}</p>
-            <button
-              onClick={() => audio.play(recap.summary_text, recap.audio_base64)}
-              disabled={recording}
-            >
-              Read aloud
-            </button>
-          </details>
-        )}
-        {state.has_pending_draft && !draft && (
-          <div className="alert recovery">
-            <AlertCircle size={18} />
-            <div>
-              <strong>An unsaved draft needs attention.</strong>
-              <p>
-                It may be open in another tab. Discard it here to continue, or
-                return to that tab to confirm it.
-              </p>
-              <button onClick={cancelDraft} disabled={disabled}>
-                Discard pending draft
-              </button>
+          )}
+          {draft && (
+            <div ref={draftPanel} className="draft-anchor">
+              <ConfirmationCard
+                key={`${draft.transcript}-${draft.readback_text}`}
+                draft={draft}
+                members={state.members}
+                loanInterestRate={state.rules.loan_interest_monthly_pct}
+                busy={disabled || uncertain}
+                muted={audio.muted}
+                onConfirm={() => run(() => commit())}
+                onCancel={cancelDraft}
+                onSelect={selectMember}
+                onEdit={editDraft}
+                onRetry={() => {
+                  setRetryToken((v) => v + 1);
+                  document
+                    .getElementById("voice-section")
+                    ?.scrollIntoView({ behavior: "smooth", block: "center" });
+                }}
+                onRead={() => readDraft(draft)}
+                onEditingChange={setEditingDraft}
+              />
             </div>
-          </div>
-        )}
-        {draft && (
-          <div ref={draftPanel} className="draft-anchor">
-            <ConfirmationCard
-              key={`${draft.transcript}-${draft.readback_text}`}
+          )}
+          <div id="voice-section">
+            <VoiceRecorder
+              active={
+                state.meeting_status === "active" &&
+                !editingDraft &&
+                !(state.has_pending_draft && !draft) &&
+                !uncertain
+              }
+              busy={disabled}
+              live={state.ai_mode === "live"}
               draft={draft}
-              members={state.members}
-              busy={disabled || uncertain}
-              onConfirm={() => run(() => commit())}
-              onCancel={cancelDraft}
-              onSelect={selectMember}
-              onEdit={editDraft}
-              onRetry={() => {
-                setRetryToken((v) => v + 1);
-                document
-                  .getElementById("voice-section")
-                  ?.scrollIntoView({ behavior: "smooth", block: "center" });
+              onSubmit={parse}
+              onRecording={(value) => {
+                setRecording(value);
+                if (value) audio.stop();
               }}
-              onRead={() => readDraft(draft)}
-              onEditingChange={setEditingDraft}
+              onError={setError}
+              transcript={transcript}
+              retryToken={retryToken}
             />
           </div>
-        )}
-        <div id="voice-section">
-          <VoiceRecorder
-            active={
-              state.meeting_status === "active" &&
-              !editingDraft &&
-              !(state.has_pending_draft && !draft) &&
-              !uncertain
-            }
-            busy={disabled}
-            live={state.ai_mode === "live"}
-            draft={draft}
-            onSubmit={parse}
-            onRecording={(value) => {
-              setRecording(value);
-              if (value) audio.stop();
-            }}
-            onError={setError}
-            transcript={transcript}
-            retryToken={retryToken}
-          />
         </div>
-        <LedgerTable state={state} />
+        <LedgerTable state={state} recentBatchIds={recentBatchIds} />
         <div className="trust-note">
           <span className="mini-mark">k.</span>
           <p>
@@ -435,7 +467,7 @@ export default function App() {
         </div>
       </main>
       <footer className="footer-actions">
-        <button onClick={speakSummary} disabled={disabled}>
+        <button onClick={speakSummary} disabled={disabled || audio.muted}>
           <Volume2 size={19} />
           <span>Speak summary</span>
         </button>
@@ -464,10 +496,7 @@ export default function App() {
           error={dialogError}
           onSave={(rules) =>
             run(async () => {
-              const next = await request("/rules", {
-                method: "PUT",
-                body: rules,
-              });
+              const next = await updateRules(rules);
               updateState(next);
               setModal(null);
               setNotice("Group rules updated.");
@@ -489,7 +518,7 @@ export default function App() {
         >
           <p className="dialog-description">
             {modal === "end"
-              ? `The final bank deposit is ${money(state.totals.bank_deposit_total)}. We’ll read the closing recap. Entries cannot be changed after closing.`
+              ? `The final bank deposit is ${money(state.totals.bank_deposit_total)}. ${audio.muted ? "You can review the closing recap." : "We’ll read the closing recap."} Entries cannot be changed after closing.`
               : modal === "undo"
                 ? `Remove the last confirmed batch for ${state.transactions[0]?.member} and restore their previous balances?`
                 : "This erases every meeting and payment and restores the ten demo members. This cannot be undone."}
@@ -529,7 +558,9 @@ export default function App() {
             {busy
               ? "Working…"
               : modal === "end"
-                ? "Close & read summary"
+                ? audio.muted
+                  ? "Close meeting"
+                  : "Close & read summary"
                 : modal === "undo"
                   ? "Undo this batch"
                   : "Erase & reset demo"}
