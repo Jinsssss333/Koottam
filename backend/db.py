@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from decimal import Decimal, InvalidOperation
+from .money import _decimal, money_sum, normalize_items
 from typing import Any
 
-DB_PATH = os.getenv("KOOTTAM_DB_PATH", "/app/data/koottam.db")
+# Resolved after dotenv loading and at connection time; tests can override DB_PATH.
+DB_PATH = None
+
+
+class MeetingConflict(ValueError):
+    pass
 
 GROUP_NAME = "Sreelekshmi NHG"
 GROUP_WARD = "Ward 14, Ernakulam, Kerala"
@@ -44,17 +53,21 @@ VALID_TX_TYPES = {
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
 
 
 @contextmanager
-def get_conn():
-    db_dir = os.path.dirname(DB_PATH)
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+def get_conn(write: bool = False):
+    path = DB_PATH or os.getenv("KOOTTAM_DB_PATH", "/app/data/koottam.db")
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        # Lock before read/modify/write, preventing concurrent updates from losing balances.
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield conn
         conn.commit()
     except Exception:
@@ -65,7 +78,7 @@ def get_conn():
 
 
 def init_db() -> None:
-    with get_conn() as conn:
+    with get_conn(write=True) as conn:
         cur = conn.cursor()
 
         cur.execute(
@@ -132,6 +145,7 @@ def init_db() -> None:
         )
 
         _seed_if_empty(conn)
+        _migrate(conn)
 
 
 def _seed_if_empty(conn: sqlite3.Connection) -> None:
@@ -171,354 +185,247 @@ def _seed_if_empty(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate(conn):
+    """Add session metadata without dropping any existing balances or ledger rows."""
+    state_columns = {row[1] for row in conn.execute("PRAGMA table_info(meeting_state)")}
+    for name, definition in {
+        "meeting_id": "INTEGER NOT NULL DEFAULT 0",
+        "opening_summary": "TEXT",
+        "pending_draft": "INTEGER NOT NULL DEFAULT 0",
+        "revision": "INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in state_columns:
+            conn.execute(f"ALTER TABLE meeting_state ADD COLUMN {name} {definition}")
+    tx_columns = {row[1] for row in conn.execute("PRAGMA table_info(transactions)")}
+    if "meeting_id" not in tx_columns:
+        conn.execute("ALTER TABLE transactions ADD COLUMN meeting_id INTEGER NOT NULL DEFAULT 0")
+        state = conn.execute("SELECT * FROM meeting_state WHERE id=1").fetchone()
+        has_entries = conn.execute("SELECT 1 FROM transactions LIMIT 1").fetchone()
+        if has_entries or state['status'] != 'idle':
+            # The old schema had no session boundaries. Preserve its existing ledger as session 1.
+            conn.execute("UPDATE transactions SET meeting_id=1")
+            conn.execute("UPDATE meeting_state SET meeting_id=1 WHERE id=1")
+    conn.execute("CREATE INDEX IF NOT EXISTS tx_meeting_id ON transactions(meeting_id, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS tx_batch_id ON transactions(batch_id)")
+    conn.execute("PRAGMA user_version=1")
+
+
 def reset_db() -> None:
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute("DELETE FROM transactions")
-        cur.execute("DELETE FROM members")
-        cur.execute("DELETE FROM rules")
-        cur.execute("DELETE FROM meeting_state")
+    with get_conn(write=True) as conn:
+        for table in ('transactions', 'members', 'rules', 'meeting_state'):
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('members', 'transactions')")
         _seed_if_empty(conn)
 
 
-def get_rules() -> dict[str, float]:
+def _rules(conn):
+    row = conn.execute("SELECT * FROM rules WHERE id=1").fetchone()
+    return {key: float(row[key]) for key in DEFAULT_RULES}
+
+
+def get_rules():
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM rules WHERE id = 1").fetchone()
-        return {
-            "weekly_thrift_default": float(row["weekly_thrift_default"]),
-            "attendance_fine": float(row["attendance_fine"]),
-            "loan_interest_monthly_pct": float(row["loan_interest_monthly_pct"]),
-            "late_repayment_fine": float(row["late_repayment_fine"]),
-            "trip_fund_opening_balance": float(row["trip_fund_opening_balance"]),
-        }
+        return _rules(conn)
 
 
-def update_rules(updates: dict[str, float]) -> dict[str, float]:
-    current = get_rules()
-    for key in DEFAULT_RULES:
-        if key in updates and updates[key] is not None:
-            current[key] = float(updates[key])
+def update_rules(updates):
+    validated = {}
+    for key, value in updates.items():
+        if key not in DEFAULT_RULES:
+            raise ValueError(f"Unknown rule: {key}")
+        number = _decimal(value, allow_zero=key in {'loan_interest_monthly_pct', 'trip_fund_opening_balance'})
+        try:
+            rounded = number.quantize(Decimal('0.01'))
+            if number != rounded:
+                raise ValueError("Rules must have at most two decimal places")
+        except InvalidOperation as exc:
+            raise ValueError("Rule is out of range") from exc
+        validated[key] = float(number)
+    with get_conn(write=True) as conn:
+        state = _meeting(conn)
+        if state['pending_draft']:
+            raise MeetingConflict("Confirm or cancel the pending draft before changing rules.")
+        for key, value in validated.items():
+            conn.execute(f"UPDATE rules SET {key}=? WHERE id=1", (value,))
+        conn.execute("UPDATE meeting_state SET revision=revision+1 WHERE id=1")
+        return _rules(conn)
 
+
+def _members(conn):
+    result = []
+    for row in conn.execute("SELECT * FROM members ORDER BY id"):
+        member = dict(row)
+        member['overdue'] = bool(member['overdue'])
+        result.append(member)
+    return result
+
+
+def get_members():
     with get_conn() as conn:
-        conn.execute(
-            """
-            UPDATE rules
-            SET weekly_thrift_default = :weekly_thrift_default,
-                attendance_fine = :attendance_fine,
-                loan_interest_monthly_pct = :loan_interest_monthly_pct,
-                late_repayment_fine = :late_repayment_fine,
-                trip_fund_opening_balance = :trip_fund_opening_balance
-            WHERE id = 1
-            """,
-            current,
-        )
-    return current
+        return _members(conn)
 
 
-def get_members() -> list[dict[str, Any]]:
+def get_member_names():
+    return [m['name'] for m in get_members()]
+
+
+def _meeting(conn):
+    return dict(conn.execute("SELECT * FROM meeting_state WHERE id=1").fetchone())
+
+
+def _require_active(conn):
+    state = _meeting(conn)
+    if state['status'] != 'active':
+        raise MeetingConflict("Start a meeting before recording or undoing entries.")
+    return state
+
+
+def _transactions(conn, order_desc=True):
+    direction = 'DESC' if order_desc else 'ASC'
+    meeting_id = _meeting(conn)['meeting_id']
+    rows = conn.execute(f"SELECT * FROM transactions WHERE meeting_id=? ORDER BY id {direction}", (meeting_id,))
+    return [{
+        'id': row['id'], 'batch_id': row['batch_id'], 'created_at': row['created_at'],
+        'member': row['member_name'], 'type': row['type'], 'amount': row['amount'],
+        'tenure_months': row['tenure_months'], 'monthly_interest': row['monthly_interest'],
+        'monthly_installment': row['monthly_installment'], 'remark': row['remark'], 'status': row['status'],
+    } for row in rows]
+
+
+def get_transactions(order_desc=True):
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM members ORDER BY id ASC").fetchall()
-        return [
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "thrift_balance": round(float(row["thrift_balance"]), 2),
-                "active_loan": round(float(row["active_loan"]), 2),
-                "fines_paid": round(float(row["fines_paid"]), 2),
-                "overdue": bool(row["overdue"]),
-                "overdue_amount": round(float(row["overdue_amount"]), 2),
-            }
-            for row in rows
-        ]
+        return _transactions(conn, order_desc)
 
 
-def get_member_names() -> list[str]:
-    with get_conn() as conn:
-        rows = conn.execute("SELECT name FROM members ORDER BY id ASC").fetchall()
-        return [row["name"] for row in rows]
-
-
-def get_transactions(order_desc: bool = True) -> list[dict[str, Any]]:
-    direction = "DESC" if order_desc else "ASC"
-    with get_conn() as conn:
-        rows = conn.execute(f"SELECT * FROM transactions ORDER BY id {direction}").fetchall()
-        return [
-            {
-                "id": row["id"],
-                "batch_id": row["batch_id"],
-                "created_at": row["created_at"],
-                "member": row["member_name"],
-                "type": row["type"],
-                "amount": round(float(row["amount"]), 2),
-                "tenure_months": row["tenure_months"],
-                "monthly_interest": row["monthly_interest"],
-                "monthly_installment": row["monthly_installment"],
-                "remark": row["remark"],
-                "status": row["status"],
-            }
-            for row in rows
-        ]
-
-
-def set_meeting_status(status: str) -> None:
-    if status not in {"idle", "active", "ended"}:
-        raise ValueError(f"Invalid meeting status: {status}")
-    now = _now_iso()
-    with get_conn() as conn:
-        if status == "active":
-            conn.execute(
-                "UPDATE meeting_state SET status = 'active', started_at = ?, ended_at = NULL WHERE id = 1",
-                (now,),
-            )
-        elif status == "ended":
-            conn.execute(
-                "UPDATE meeting_state SET status = 'ended', ended_at = ? WHERE id = 1",
-                (now,),
-            )
+def start_meeting():
+    with get_conn(write=True) as conn:
+        state = _meeting(conn)
+        if state['status'] == 'active' and state['opening_summary']:
+            return json.loads(state['opening_summary'])
+        rules = _rules(conn)
+        if state['status'] == 'ended':
+            trip = money_sum([rules['trip_fund_opening_balance']] +
+                             [tx['amount'] for tx in _transactions(conn) if tx['type'] == 'trip_fund'])
+            # Carry the separate fund forward into this meeting's opening balance.
+            conn.execute("UPDATE rules SET trip_fund_opening_balance=? WHERE id=1", (trip,))
         else:
-            conn.execute(
-                "UPDATE meeting_state SET status = 'idle', started_at = NULL, ended_at = NULL WHERE id = 1"
-            )
+            trip = rules['trip_fund_opening_balance']
+        members = _members(conn)
+        opening = {'savings': money_sum(m['thrift_balance'] for m in members),
+                   'loans': money_sum(m['active_loan'] for m in members), 'trip_fund': trip,
+                   'overdue': [m['name'] for m in members if m['overdue']]}
+        meeting_id = state['meeting_id'] if state['status'] == 'active' else state['meeting_id'] + 1
+        conn.execute("""UPDATE meeting_state SET status='active', meeting_id=?, started_at=?,
+                     ended_at=NULL, opening_summary=?, pending_draft=0, revision=revision+1 WHERE id=1""",
+                     (meeting_id, _now_iso(), json.dumps(opening)))
+        return opening
 
 
-def confirm_transactions(
-    member_name: str,
-    items: list[dict[str, Any]],
-    remark: str | None = None,
-) -> tuple[str, str]:
-    if not items:
-        raise ValueError("At least one transaction item is required.")
+def end_meeting():
+    with get_conn(write=True) as conn:
+        state = _meeting(conn)
+        if state['status'] == 'ended':
+            return
+        _require_active(conn)
+        if state['pending_draft']:
+            raise MeetingConflict("Confirm or cancel the pending draft before ending the meeting.")
+        conn.execute("UPDATE meeting_state SET status='ended', ended_at=?, revision=revision+1 WHERE id=1", (_now_iso(),))
 
-    rules = get_rules()
-    batch_id = str(uuid.uuid4())
-    now = _now_iso()
 
+def voice_context():
     with get_conn() as conn:
-        cur = conn.cursor()
-        member = cur.execute(
-            "SELECT * FROM members WHERE LOWER(name) = LOWER(?)",
-            (member_name.strip(),),
-        ).fetchone()
+        state = _require_active(conn)
+        return [m['name'] for m in _members(conn)], _rules(conn), state['meeting_id'], state['revision']
+
+
+def record_parse(result, meeting_id, revision):
+    """Track a pending draft only. A parse/voice command never commits financial rows."""
+    with get_conn(write=True) as conn:
+        state = _require_active(conn)
+        if state['meeting_id'] != meeting_id or state['revision'] != revision:
+            raise MeetingConflict("The meeting changed while parsing. Please retry the entry.")
+        pending = state['pending_draft']
+        if result['intent'] in ('new_entry', 'edit'):
+            pending = 1
+        elif result['intent'] == 'cancel':
+            pending = 0
+        conn.execute("UPDATE meeting_state SET pending_draft=?, revision=revision+1 WHERE id=1", (pending,))
+
+
+def confirm_transactions(member_name, items, remark=None):
+    with get_conn(write=True) as conn:
+        state = _require_active(conn)
+        items = normalize_items(items, _rules(conn))
+        member = conn.execute("SELECT * FROM members WHERE LOWER(name)=LOWER(?)", (member_name.strip(),)).fetchone()
         if not member:
-            raise ValueError(f"Member '{member_name}' not found in Sreelekshmi NHG.")
-
-        canonical_name = member["name"]
-        thrift_bal = float(member["thrift_balance"])
-        active_loan = float(member["active_loan"])
-        fines_paid = float(member["fines_paid"])
-        overdue = int(member["overdue"])
-        overdue_amount = float(member["overdue_amount"])
-
+            raise ValueError("Member not found in Sreelekshmi NHG.")
+        values = dict(member)
+        batch_id, now = str(uuid.uuid4()), _now_iso()
         for item in items:
-            tx_type = item["type"]
-            if tx_type not in VALID_TX_TYPES:
-                raise ValueError(f"Unsupported transaction type: {tx_type}")
-
-            raw_amount = item.get("amount")
-            if raw_amount is None or float(raw_amount) <= 0:
-                if tx_type == "attendance_fine":
-                    amount = rules["attendance_fine"]
-                elif tx_type == "late_fine":
-                    amount = rules["late_repayment_fine"]
-                elif tx_type == "thrift_deposit":
-                    amount = rules["weekly_thrift_default"]
-                else:
-                    raise ValueError(f"Positive amount required for {tx_type}.")
-            else:
-                amount = round(float(raw_amount), 2)
-
-            tenure_months = item.get("tenure_months")
-            monthly_interest = item.get("monthly_interest")
-            monthly_installment = item.get("monthly_installment")
-
-            if tx_type == "internal_loan":
-                tenure_months = int(tenure_months) if tenure_months else 10
-                if monthly_interest is None:
-                    monthly_interest = round(amount * (rules["loan_interest_monthly_pct"] / 100.0), 2)
-                if monthly_installment is None:
-                    monthly_installment = round((amount / tenure_months) + monthly_interest, 2)
-
-            cur.execute(
-                """
-                INSERT INTO transactions (
-                    batch_id, created_at, member_name, type, amount,
-                    tenure_months, monthly_interest, monthly_installment,
-                    remark, status,
-                    prev_thrift_balance, prev_active_loan, prev_fines_paid,
-                    prev_overdue, prev_overdue_amount
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, ?)
-                """,
-                (
-                    batch_id,
-                    now,
-                    canonical_name,
-                    tx_type,
-                    amount,
-                    tenure_months,
-                    monthly_interest,
-                    monthly_installment,
-                    remark,
-                    thrift_bal,
-                    active_loan,
-                    fines_paid,
-                    overdue,
-                    overdue_amount,
-                ),
-            )
-
-            if tx_type == "thrift_deposit":
-                thrift_bal = round(thrift_bal + amount, 2)
-            elif tx_type == "internal_loan":
-                active_loan = round(active_loan + amount, 2)
-            elif tx_type == "loan_repayment":
-                active_loan = round(max(0.0, active_loan - amount), 2)
-                if overdue and amount >= overdue_amount:
-                    overdue = 0
-                    overdue_amount = 0.0
-            elif tx_type in ("attendance_fine", "late_fine"):
-                fines_paid = round(fines_paid + amount, 2)
-            elif tx_type == "trip_fund":
-                pass
-
-        cur.execute(
-            """
-            UPDATE members
-            SET thrift_balance = ?,
-                active_loan = ?,
-                fines_paid = ?,
-                overdue = ?,
-                overdue_amount = ?
-            WHERE id = ?
-            """,
-            (thrift_bal, active_loan, fines_paid, overdue, overdue_amount, member["id"]),
-        )
-
-    return batch_id, canonical_name
+            conn.execute("""INSERT INTO transactions (
+                batch_id, created_at, member_name, type, amount, tenure_months,
+                monthly_interest, monthly_installment, remark, status,
+                prev_thrift_balance, prev_active_loan, prev_fines_paid, prev_overdue,
+                prev_overdue_amount, meeting_id) VALUES (?,?,?,?,?,?,?,?,?,'confirmed',?,?,?,?,?,?)""",
+                (batch_id, now, member['name'], item['type'], item['amount'], item['tenure_months'],
+                 item['monthly_interest'], item['monthly_installment'], remark,
+                 values['thrift_balance'], values['active_loan'], values['fines_paid'],
+                 values['overdue'], values['overdue_amount'], state['meeting_id']))
+            kind, amount = item['type'], item['amount']
+            if kind == 'thrift_deposit':
+                values['thrift_balance'] = money_sum([values['thrift_balance'], amount])
+            elif kind == 'internal_loan':
+                values['active_loan'] = money_sum([values['active_loan'], amount])
+            elif kind == 'loan_repayment':
+                values['active_loan'] = max(0, money_sum([values['active_loan'], -amount]))
+                if amount >= values['overdue_amount']:
+                    values['overdue'], values['overdue_amount'] = 0, 0
+            elif kind in ('attendance_fine', 'late_fine'):
+                values['fines_paid'] = money_sum([values['fines_paid'], amount])
+        conn.execute("""UPDATE members SET thrift_balance=:thrift_balance, active_loan=:active_loan,
+                     fines_paid=:fines_paid, overdue=:overdue, overdue_amount=:overdue_amount WHERE id=:id""", values)
+        conn.execute("UPDATE meeting_state SET pending_draft=0, revision=revision+1 WHERE id=1")
+        return batch_id, member['name']
 
 
-def undo_last_batch() -> dict[str, Any] | None:
-    with get_conn() as conn:
-        cur = conn.cursor()
-        latest = cur.execute(
-            "SELECT batch_id FROM transactions ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+def undo_last_batch():
+    with get_conn(write=True) as conn:
+        state = _require_active(conn)
+        if state['pending_draft']:
+            raise MeetingConflict("Confirm or cancel the pending draft before undoing an entry.")
+        latest = conn.execute("SELECT batch_id FROM transactions WHERE meeting_id=? ORDER BY id DESC LIMIT 1", (state['meeting_id'],)).fetchone()
         if not latest:
             return None
-
-        batch_id = latest["batch_id"]
-        rows = cur.execute(
-            "SELECT * FROM transactions WHERE batch_id = ? ORDER BY id DESC",
-            (batch_id,),
-        ).fetchall()
-
+        rows = conn.execute("SELECT * FROM transactions WHERE batch_id=? ORDER BY id DESC", (latest['batch_id'],)).fetchall()
         for row in rows:
-            cur.execute(
-                """
-                UPDATE members
-                SET thrift_balance = ?,
-                    active_loan = ?,
-                    fines_paid = ?,
-                    overdue = ?,
-                    overdue_amount = ?
-                WHERE name = ?
-                """,
-                (
-                    row["prev_thrift_balance"],
-                    row["prev_active_loan"],
-                    row["prev_fines_paid"],
-                    row["prev_overdue"],
-                    row["prev_overdue_amount"],
-                    row["member_name"],
-                ),
-            )
-
-        cur.execute("DELETE FROM transactions WHERE batch_id = ?", (batch_id,))
-        return {
-            "batch_id": batch_id,
-            "member": rows[0]["member_name"],
-            "items_removed": len(rows),
-        }
+            conn.execute("""UPDATE members SET thrift_balance=?, active_loan=?, fines_paid=?,
+                         overdue=?, overdue_amount=? WHERE name=?""", (row['prev_thrift_balance'],
+                         row['prev_active_loan'], row['prev_fines_paid'], row['prev_overdue'],
+                         row['prev_overdue_amount'], row['member_name']))
+        conn.execute("DELETE FROM transactions WHERE batch_id=?", (latest['batch_id'],))
+        conn.execute("UPDATE meeting_state SET revision=revision+1 WHERE id=1")
+        return {'batch_id': latest['batch_id'], 'member': rows[0]['member_name'], 'items_removed': len(rows)}
 
 
-def get_full_state(ai_mode: str, has_pending_draft: bool = False) -> dict[str, Any]:
+def get_full_state(ai_mode, has_pending_draft=False):
+    # One read transaction: balances, totals, and score all describe the same snapshot.
     with get_conn() as conn:
-        ms = conn.execute("SELECT * FROM meeting_state WHERE id = 1").fetchone()
-
-    rules = get_rules()
-    members = get_members()
-    transactions = get_transactions(order_desc=True)
-
-    thrift_today = 0.0
-    repayments_today = 0.0
-    attendance_fines_today = 0.0
-    late_fines_today = 0.0
-    loans_today = 0.0
-    trip_fund_today = 0.0
-
-    has_thrift_today = False
-    has_loan_today = False
-    has_repayment_or_fine_today = False
-
-    for tx in transactions:
-        t = tx["type"]
-        amt = float(tx["amount"])
-        if t == "thrift_deposit":
-            thrift_today += amt
-            has_thrift_today = True
-        elif t == "loan_repayment":
-            repayments_today += amt
-            has_repayment_or_fine_today = True
-        elif t == "attendance_fine":
-            attendance_fines_today += amt
-            has_repayment_or_fine_today = True
-        elif t == "late_fine":
-            late_fines_today += amt
-            has_repayment_or_fine_today = True
-        elif t == "internal_loan":
-            loans_today += amt
-            has_loan_today = True
-        elif t == "trip_fund":
-            trip_fund_today += amt
-
-    fines_today = round(attendance_fines_today + late_fines_today, 2)
-    bank_deposit_total = round(
-        thrift_today + repayments_today + attendance_fines_today + late_fines_today - loans_today,
-        2,
-    )
-    trip_fund_total = round(rules["trip_fund_opening_balance"] + trip_fund_today, 2)
-
-    meeting_status = ms["status"]
-    meeting_started = meeting_status in ("active", "ended")
-    any_active_loan = any(m["active_loan"] > 0 for m in members)
-
-    checks = {
-        "regular_meeting": meeting_started,
-        "savings_logged": has_thrift_today,
-        "internal_lending": any_active_loan or has_loan_today,
-        "repayments_tracked": has_repayment_or_fine_today,
-        "books_balanced": meeting_started and (not has_pending_draft),
-    }
-
-    return {
-        "group_name": ms["group_name"],
-        "ward": ms["ward"],
-        "meeting_status": meeting_status,
-        "ai_mode": ai_mode,
-        "rules": rules,
-        "members": members,
-        "transactions": transactions,
-        "totals": {
-            "total_thrift_today": round(thrift_today, 2),
-            "total_repayments_today": round(repayments_today, 2),
-            "total_fines_today": fines_today,
-            "total_loans_disbursed_today": round(loans_today, 2),
-            "bank_deposit_total": bank_deposit_total,
-            "trip_fund_total": trip_fund_total,
-        },
-        "panchasutra": {
-            "score": sum(1 for v in checks.values() if v),
-            "max_score": 5,
-            "checks": checks,
-        },
-    }
+        state, rules, members = _meeting(conn), _rules(conn), _members(conn)
+        transactions = _transactions(conn)
+        totals_by_type = {kind: money_sum(t['amount'] for t in transactions if t['type'] == kind) for kind in VALID_TX_TYPES}
+        thrift, repayments, loans = (totals_by_type[k] for k in ('thrift_deposit', 'loan_repayment', 'internal_loan'))
+        fines = money_sum([totals_by_type['attendance_fine'], totals_by_type['late_fine']])
+        started = state['status'] in ('active', 'ended')
+        pending = bool(state['pending_draft'] or has_pending_draft)
+        checks = {'regular_meeting': started, 'savings_logged': thrift > 0,
+                  'internal_lending': any(m['active_loan'] > 0 for m in members) or loans > 0,
+                  'repayments_tracked': repayments > 0 or fines > 0,
+                  'books_balanced': started and not pending}
+        return {'group_name': state['group_name'], 'ward': state['ward'], 'meeting_status': state['status'],
+                'meeting_id': state['meeting_id'], 'has_pending_draft': pending,
+                'ai_mode': ai_mode, 'rules': rules, 'members': members, 'transactions': transactions,
+                'totals': {'total_thrift_today': thrift, 'total_repayments_today': repayments,
+                           'total_fines_today': fines, 'total_loans_disbursed_today': loans,
+                           'bank_deposit_total': money_sum([thrift, repayments, fines, -loans]),
+                           'trip_fund_total': money_sum([rules['trip_fund_opening_balance'], totals_by_type['trip_fund']])},
+                'panchasutra': {'score': sum(checks.values()), 'max_score': 5, 'checks': checks}}
