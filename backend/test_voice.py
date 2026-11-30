@@ -410,7 +410,7 @@ class GeminiSDKTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([i["type"] for i in result["items"]], kinds)
                 self.assertEqual([i["amount"] for i in result["items"]], EXPECTED_AMOUNTS[index])
                 call = generate.call_args.kwargs
-                self.assertEqual(call["model"], "gemini-2.5-flash")
+                self.assertEqual(call["model"], "gemini-3.8-flash")
                 self.assertEqual(json.loads(call["contents"])["utterance"], phrase)
                 self.assertIn("$defs", call["config"].response_schema.model_json_schema())
             self.assertEqual(constructor.return_value.aio.__aexit__.await_count, 10)
@@ -439,7 +439,7 @@ class GeminiSDKTests(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(await request.aread())
                 requests.append(body)
                 self.assertEqual(request.method, "POST")
-                self.assertTrue(request.url.path.endswith("models/gemini-2.5-flash:generateContent"))
+                self.assertTrue(request.url.path.endswith("models/gemini-3.8-flash:generateContent"))
                 config = body["generationConfig"]
                 self.assertEqual(config["responseMimeType"], "application/json")
                 schema = config["responseSchema"]

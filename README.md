@@ -25,7 +25,7 @@ There is no frontend service or page on port 3000 yet.
 
 For live speech, copy `.env.example` to `.env`, set `SARVAM_API_KEY` and
 `GEMINI_API_KEY` locally, then recreate the service with `docker compose up -d`.
-Never commit `.env`. Models are Saaras v4, Gemini 2.5 Flash, and Bulbul v4 Flash.
+Never commit `.env`. Models are Saaras v4, Gemini 3.8 Flash, and Bulbul v4 Flash.
 A provider failure falls back to local text parsing or browser TTS; audio alone
 needs working STT. `ai_mode` on a parse response identifies its extraction mode;
 the health/state mode reports whether both provider keys are configured.
@@ -119,3 +119,6 @@ no meeting identifiers. Historical meeting boundaries cannot be reconstructed.
 The backend serializes ledger writes and reads each displayed state in a single
 SQLite transaction. Back up real group data before adopting a new application
 version; the current seed/reset workflow is intended for the hackathon demo.
+
+Gemini extraction uses `gemini-3.8-flash`: the originally specified 2.5 Flash
+returned HTTP 404 for the configured account, directing new users to 3.8 Flash.
