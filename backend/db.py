@@ -9,6 +9,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from .money import _decimal, money_sum, normalize_items
+from .layerbase import LayerbaseConnection
 from typing import Any
 
 # Resolved after dotenv loading and at connection time; tests can override DB_PATH.
@@ -58,20 +59,34 @@ def _now_iso() -> str:
 
 @contextmanager
 def get_conn(write: bool = False):
-    path = DB_PATH or os.getenv("KOOTTAM_DB_PATH", "/app/data/koottam.db")
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
+    path = DB_PATH or os.getenv("KOOTTAM_DB_PATH")
+    url, token = os.getenv("LIBSQL_URL"), os.getenv("LIBSQL_AUTH_TOKEN")
+    if not path and (url or token or os.getenv("VERCEL") == "1"):
+        if not (url and token):
+            raise RuntimeError("Set both LIBSQL_URL and LIBSQL_AUTH_TOKEN.")
+        conn = LayerbaseConnection(url, token)
+    else:
+        path = path or "/app/data/koottam.db"
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=10)
+        conn.row_factory = sqlite3.Row
+    transaction_started = False
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         # Lock before read/modify/write, preventing concurrent updates from losing balances.
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        transaction_started = True
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        if transaction_started:
+            try:
+                conn.rollback()
+            except Exception:
+                # Preserve the original error if the remote transaction was lost.
+                pass
         raise
     finally:
         conn.close()
@@ -79,8 +94,11 @@ def get_conn(write: bool = False):
 
 def init_db() -> None:
     with get_conn(write=True) as conn:
-        if conn.execute("PRAGMA user_version").fetchone()[0] > 1:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > 1:
             raise RuntimeError("Database schema is newer than this backend supports")
+        if version == 1:
+            return
         cur = conn.cursor()
 
         cur.execute(
@@ -154,12 +172,13 @@ def _seed_if_empty(conn: sqlite3.Connection) -> None:
     cur = conn.cursor()
 
     if cur.execute("SELECT COUNT(*) FROM members").fetchone()[0] == 0:
-        cur.executemany(
+        values = ", ".join(["(?, ?, ?, 0.0, ?, ?)"] * len(SEED_MEMBERS))
+        fields = ("name", "thrift_balance", "active_loan", "overdue", "overdue_amount")
+        cur.execute(
             """
             INSERT INTO members (name, thrift_balance, active_loan, fines_paid, overdue, overdue_amount)
-            VALUES (:name, :thrift_balance, :active_loan, 0.0, :overdue, :overdue_amount)
-            """,
-            SEED_MEMBERS,
+            VALUES """ + values,
+            tuple(member[field] for member in SEED_MEMBERS for field in fields),
         )
 
     if cur.execute("SELECT COUNT(*) FROM rules").fetchone()[0] == 0:
