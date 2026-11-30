@@ -457,14 +457,6 @@ export default function App() {
           </div>
         </div>
         <LedgerTable state={state} recentBatchIds={recentBatchIds} />
-        <div className="trust-note">
-          <span className="mini-mark">k.</span>
-          <p>
-            Spoken together. Recorded together.
-            <br />
-            <strong>Your group’s trust, in every entry.</strong>
-          </p>
-        </div>
       </main>
       <footer className="footer-actions">
         <button onClick={speakSummary} disabled={disabled || audio.muted}>

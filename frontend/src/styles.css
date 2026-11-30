@@ -765,27 +765,6 @@ tbody tr > * {
   padding: 2px 5px;
   font-size: 8px;
 }
-.trust-note {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 11px;
-  margin: 34px 0;
-  padding-bottom: 20px;
-}
-.mini-mark {
-  font-size: 25px;
-  font-weight: 700;
-  color: #777;
-}
-.trust-note p {
-  font-size: 9px;
-  line-height: 1.7;
-  color: var(--muted);
-}
-.trust-note strong {
-  font-weight: 400;
-}
 .footer-actions {
   position: sticky;
   bottom: 0;
@@ -1245,9 +1224,6 @@ label input {
   th,
   td {
     padding-block: 7px;
-  }
-  .trust-note {
-    grid-column: 1 / -1;
   }
   .draft-anchor {
     scroll-margin-top: 12px;
