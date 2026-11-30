@@ -117,7 +117,7 @@ paid late' is a remark, not an additional fine. Do not calculate interest; the s
         context = json.dumps({"members": members, "rules": rules, "utterance": text}, ensure_ascii=False)
         async with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30000)).aio as client:
             result = await asyncio.wait_for(client.models.generate_content(
-                model="gemini-3.8-flash", contents=context,
+                model="gemini-3.5-flash-lite", contents=context,
                 config=types.GenerateContentConfig(system_instruction=instructions, temperature=0,
                                                    response_mime_type="application/json", response_schema=schema),
             ), timeout=PROVIDER_TIMEOUT_SECONDS)
