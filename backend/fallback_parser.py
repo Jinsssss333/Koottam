@@ -5,7 +5,12 @@ This module only prepares drafts. It never writes or confirms a ledger entry.
 from __future__ import annotations
 
 import re
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal
+
+try:
+    from .money import normalize_items
+except ImportError:
+    from money import normalize_items
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -37,11 +42,6 @@ SYNONYMS = {
 LABELS = {
     "thrift_deposit": "deposit", "internal_loan": "loan", "loan_repayment": "loan repayment",
     "attendance_fine": "absent fine", "late_fine": "late fine", "trip_fund": "trip fund",
-}
-DEFAULTS = {
-    "thrift_deposit": ("weekly_thrift_default", 200),
-    "attendance_fine": ("attendance_fine", 10),
-    "late_fine": ("late_repayment_fine", 20),
 }
 WORD_PATTERN = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in sorted(NUMBER_WORDS, key=len, reverse=True)) + r")\b")
 PHRASE_TYPES = {phrase: kind for kind, phrases in SYNONYMS.items() for phrase in phrases}
@@ -107,56 +107,6 @@ def empty_result(text: str | None = None) -> dict[str, Any]:
     return {"ai_mode": "demo_fallback", "transcript": (text or "").strip(), "intent": "unclear",
             "member": None, "needs_disambiguation": False, "candidate_members": [], "items": [],
             "remark": None, "readback_text": RETRY_TEXT, "audio_base64": None}
-
-
-def _decimal(value: Any, *, allow_zero: bool = False) -> Decimal:
-    if isinstance(value, bool):
-        raise ValueError("A number is required")
-    try:
-        number = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise ValueError("Invalid number") from exc
-    if not number.is_finite() or number < 0 or (not allow_zero and number == 0):
-        raise ValueError("A positive finite number is required")
-    return number
-
-
-def normalize_items(items: list[dict], rules: dict) -> list[dict]:
-    """Validate an entire batch, apply omitted defaults, and recompute loan math.
-
-    Reject the whole draft if any item is invalid; never silently drop money.
-    """
-    if not isinstance(items, list) or not items:
-        raise ValueError("No items")
-    normalized = []
-    for raw in items:
-        if not isinstance(raw, dict) or raw.get("type") not in SYNONYMS:
-            raise ValueError("Unknown transaction type")
-        kind = raw["type"]
-        amount = raw.get("amount")
-        if amount is None and kind in DEFAULTS:
-            key, default = DEFAULTS[kind]
-            amount = rules.get(key, default)
-        amount = _decimal(amount)
-        try:
-            amount = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if amount <= 0:
-                raise ValueError("Amount rounds to zero")
-            item = {"type": kind, "amount": float(amount), "tenure_months": None,
-                    "monthly_interest": None, "monthly_installment": None,
-                    "confidence": "high" if raw.get("confidence", "high") == "high" else "low"}
-            if kind == "internal_loan":
-                tenure = _decimal(raw.get("tenure_months") if raw.get("tenure_months") is not None else 10)
-                if tenure != tenure.to_integral_value():
-                    raise ValueError("Tenure must be whole months")
-                rate = _decimal(rules.get("loan_interest_monthly_pct", 1), allow_zero=True)
-                interest = (amount * rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                installment = (amount / tenure + interest).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                item.update(tenure_months=int(tenure), monthly_interest=float(interest), monthly_installment=float(installment))
-        except (InvalidOperation, OverflowError) as exc:
-            raise ValueError("Invalid financial value") from exc
-        normalized.append(item)
-    return normalized
 
 
 def build_readback(member: str, items: list[dict], remark: str | None = None) -> str:
