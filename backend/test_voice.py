@@ -94,6 +94,18 @@ EXPECTED_AMOUNTS = [[200, 10], [5000], [50], [200], [500], [10], [20], [200, 20]
 
 
 class KeylessParserTests(unittest.TestCase):
+    def test_name_restart_keeps_one_payment_and_original_transcript(self):
+        for phrase in ("Leela, sorry, Leela അല്ല, Suma 300 trip fund",
+                       "Leela, no not Leela Suma 300 trip fund",
+                       "Leela sorry Suma 300 trip fund"):
+            result = parse_manglish(phrase, MEMBERS, RULES)
+            self.assertEqual(result["member"], "Suma")
+            self.assertEqual(result["items"][0]["amount"], 300)
+            self.assertEqual(result["transcript"], phrase)
+        for phrase in ("Leela 200 deposit and Suma 300 trip fund",
+                       "Leela 200 deposit sorry Suma 300 trip fund"):
+            self.assertEqual(parse_manglish(phrase, MEMBERS, RULES)["intent"], "unclear")
+
     def test_ten_manglish_phrases(self) -> None:
         for index, (utterance, expected_member, expected_types) in enumerate(PHRASES):
             with self.subTest(utterance=utterance):

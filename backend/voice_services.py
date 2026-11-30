@@ -18,11 +18,11 @@ from typing import Literal
 
 try:
     from .fallback_parser import (
-        build_readback, empty_result, match_member, normalize_items, parse_draft_command, parse_manglish,
+        build_readback, empty_result, match_member, normalize_items, parse_draft_command, parse_manglish, resolve_name_restart,
     )
 except ImportError:
     from fallback_parser import (
-        build_readback, empty_result, match_member, normalize_items, parse_draft_command, parse_manglish,
+        build_readback, empty_result, match_member, normalize_items, parse_draft_command, parse_manglish, resolve_name_restart,
     )
 
 logger = logging.getLogger(__name__)
@@ -142,7 +142,7 @@ def _validated_extraction(payload: dict, transcript: str, members: list[str], ru
     candidates = list(dict.fromkeys(m for m in payload.get("candidate_members", []) if m in members))
     ambiguous = bool(payload.get("needs_disambiguation"))
     # Preserve deterministic name uncertainty even if the model selects one candidate.
-    name_text = re.split(r"\bremark\b", transcript, maxsplit=1, flags=re.I)[0]
+    name_text = re.split(r"\bremark\b", resolve_name_restart(transcript, members), maxsplit=1, flags=re.I)[0]
     explicitly_named = [m for m in members if re.search(rf"(?<!\w){re.escape(m)}(?!\w)", name_text, re.I)]
     if len(explicitly_named) > 1:
         result["readback_text"] = "Please record one member at a time. Say the member name and amount again."
@@ -194,7 +194,7 @@ async def process_voice_input(
         # Deterministic commands retain the mode of the draft they operate on.
         result["ai_mode"] = "live" if active_draft.get("ai_mode") == "live" else "demo_fallback"
     else:
-        extracted = await _extract_with_gemini(transcript, members, rules) if transcript else None
+        extracted = await _extract_with_gemini(resolve_name_restart(transcript, members), members, rules) if transcript else None
         if extracted is None:
             result = parse_manglish(transcript, members, rules, active_draft)
         else:
