@@ -1,0 +1,22 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - koottam_data:/app/data
+    environment:
+      - SARVAM_API_KEY=${SARVAM_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - KOOTTAM_DB_PATH=/app/data/koottam.db
+
+  # Uncomment in Phase 2 once ./frontend is added:
+  # frontend:
+  #   build: ./frontend
+  #   ports:
+  #     - "3000:3000"
+  #   depends_on:
+  #     - backend
+
+volumes:
+  koottam_data:
