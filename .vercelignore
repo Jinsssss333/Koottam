@@ -1,0 +1,6 @@
+.env*
+.git/
+data/
+frontend/
+**/__pycache__/
+**/*.db*
