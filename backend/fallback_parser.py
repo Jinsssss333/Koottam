@@ -196,6 +196,24 @@ def _parse_items(text: str, rules: dict) -> list[dict]:
     return normalize_items(raw, rules)
 
 
+def resolve_name_restart(text: str, members: list[str]) -> str:
+    """Accept an explicit name restart before any financial details are spoken."""
+    name = "(?:" + "|".join(re.escape(member) for member in sorted(members, key=len, reverse=True)) + ")"
+    prefix = re.match(
+        rf"^\s*{name}(?:[\s,.—–-]+(?:{name}|sorry|ക്ഷമിക്കണം))*"
+        rf"[\s,.—–-]+(?:അല്ല|alla|not|no)(?:[\s,.—–-]+(?:not|{name}|അല്ല|alla))*"
+        rf"[\s,.—–-]+(?P<replacement>{name})(?=[\s,.—–-]|$)",
+        text, re.I,
+    )
+    if prefix:
+        return text[prefix.start("replacement"):]
+    prefix = re.match(
+        rf"^\s*{name}[\s,.—–-]+(?:sorry|ക്ഷമിക്കണം)[\s,.—–-]+"
+        rf"(?P<replacement>{name})(?=[\s,.—–-]|$)", text, re.I,
+    )
+    return text[prefix.start("replacement"):] if prefix else text
+
+
 def parse_draft_command(text: str, members: list[str], rules: dict, draft: dict) -> dict | None:
     if not isinstance(draft, dict):
         return empty_result(text)
@@ -250,7 +268,7 @@ def parse_manglish(text: str | None, members: list[str], rules: dict[str, Any], 
         command = parse_draft_command(transcript, members, rules, active_draft)
         if command is not None:
             return command
-    parts = re.split(r"\bremark\b\s*[:,-]?\s*", transcript, maxsplit=1, flags=re.I)
+    parts = re.split(r"\bremark\b\s*[:,-]?\s*", resolve_name_restart(transcript, members), maxsplit=1, flags=re.I)
     remark = parts[1].strip() or None if len(parts) > 1 else None
     exact_names = [m for m in members if re.search(rf"(?<!\w){re.escape(m)}(?!\w)", parts[0], re.I)]
     if len(exact_names) > 1:
